@@ -7,6 +7,11 @@
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true,
+    // 死代码防线（第七轮 P2）：开着这两个开关，未使用的导入/局部变量
+    // 会在 `npm run typecheck` 阶段直接红掉，而不是靠人工 review。
+    // 实测清理前有 23 处（14 个死导入 + 4 个未使用参数 + 测试文件内 5 处）。
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
     "jsx": "react-jsx",
     "types": ["vite/client", "node"]
   },

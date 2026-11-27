@@ -137,7 +137,7 @@ export class QuotaExhaustedError extends Error {
     const mins = resetAtMs > 0 ? Math.max(1, Math.ceil((resetAtMs - Date.now()) / 60000)) : 0;
     super(
       mins > 0
-        ? `Open-Meteo 小时额度已用尽，约 ${mins} 分钟后恢复。这不是本地故障 —— 免费额度为 5000 单位/小时，本应用单次查询消耗约 112 单位（3 模型 × 6 环 × 62 变量）。`
+        ? `Open-Meteo 小时额度已用尽，约 ${mins} 分钟后恢复。这不是本地故障 —— 免费额度为 5000 单位/小时，本应用单次查询消耗约 106.5 单位（3 模型 × 6 环 × 58 变量）。`
         : 'Open-Meteo 小时额度已用尽。这不是本地故障 —— 请稍后重试。',
     );
     this.name = 'QuotaExhaustedError';
@@ -564,16 +564,31 @@ function buildAerosol(hourly: OmHourly, offsetSeconds: number): AerosolSample[] 
     if (!Number.isFinite(timeMs)) continue;
     // Air quality API 不要模型后缀
     const aodRaw = numOrNull((hourly['aerosol_optical_depth'] as Array<number | null>)?.[i]);
+    // PM / dust / RH 也必须保留 null 语义（第七轮 P1-05 / P2-05）。
+    //
+    // 上一版三个都用 `num(x)` 填 0，而 0 恰好满足 crystal 判据里的
+    // `PM < 25` 与 `DU < 40` —— 接口部分失败时反而被判成「水晶天」。
+    // 现在缺测时填**气候学中值**并标记 false，宁可保守也不虚高。
+    const dustRaw = numOrNull((hourly['dust'] as Array<number | null>)?.[i]);
+    const pm25Raw = numOrNull((hourly['pm2_5'] as Array<number | null>)?.[i]);
+    const pm10Raw = numOrNull((hourly['pm10'] as Array<number | null>)?.[i]);
+    const rhRaw = numOrNull((hourly['relative_humidity_2m'] as Array<number | null>)?.[i]);
     out.push({
       timeMs,
       // 保留 null 语义：数值上仍需一个可用于插值的占位（0.22 = 气候学中值），
       // 但 `aodValid` 明确标记它是不是真值。引擎据此把 `available` 判成 false。
       aod: clamp(aodRaw ?? CLIMATOLOGICAL_AOD, 0, 3),
-      dust: Math.max(0, num((hourly['dust'] as Array<number | null>)?.[i])),
-      pm25: Math.max(0, num((hourly['pm2_5'] as Array<number | null>)?.[i])),
-      pm10: Math.max(0, num((hourly['pm10'] as Array<number | null>)?.[i])),
-      humidity: clamp(num((hourly['relative_humidity_2m'] as Array<number | null>)?.[i], 55), 0, 100),
+      // 气候学中值：全球城市背景 PM2.5 ≈ 20 µg/m³、沙尘 ≈ 10 µg/m³
+      dust: Math.max(0, dustRaw ?? 10),
+      pm25: Math.max(0, pm25Raw ?? 20),
+      pm10: Math.max(0, pm10Raw ?? 30),
+      // RH 缺测时填 55（吸湿增长的中性起点），但标记 false；
+      // 引擎会优先用本模型的 2m 湿度（profile.local.humidity）。
+      humidity: clamp(rhRaw ?? 55, 0, 100),
       aodValid: aodRaw != null && aodRaw >= 0,
+      pmValid: pm25Raw != null && pm25Raw >= 0,
+      dustValid: dustRaw != null && dustRaw >= 0,
+      humidityValid: rhRaw != null && rhRaw >= 0,
     });
   }
   return out;

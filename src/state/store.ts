@@ -88,6 +88,13 @@ const DEFAULT_QUERY: Query = {
 /** 请求序号与取消句柄（模块级，不属于 UI 状态） */
 let loadSeq = 0;
 let inflightAbort: AbortController | null = null;
+/**
+ * 机位高度滑块的防抖句柄（模块级，不进 state —— 避免每次 set 触发渲染）。
+ *
+ * `predictSunset` 在 72h × 3 模型下实测 1646ms/次；滑块 201 步全扫
+ * 是 95s 主线程占用。防抖到 180ms 后只算最后一步。
+ */
+let heightDebounceTimer: number | null = null;
 
 export const useStore = create<Store>((set, get) => ({
   query: DEFAULT_QUERY,
@@ -117,14 +124,19 @@ export const useStore = create<Store>((set, get) => ({
     // （setPoint 已单独处理 point；这里覆盖 dateISO/mode 的路径。）
     const dropOzone = patch.point || patch.dateISO || patch.mode;
     set((s) => ({ query: next, ozoneDu: dropOzone ? null : s.ozoneDu }));
-    if (
-      patch.point ||
-      patch.dateISO ||
-      patch.mode ||
-      patch.models ||
-      patch.primaryModel
-    ) {
+    if (patch.point || patch.dateISO || patch.mode || patch.models) {
       void get().load();
+    } else if (patch.primaryModel !== undefined) {
+      // **切换主源是纯展示层操作，绝不能重发网络请求**（第七轮 P1-07）。
+      //
+      // 上一版把 `primaryModel` 也塞进上面那个条件里，于是点
+      // MultiModelCard 上的模型圆点（每个都是一次 onPromote）
+      // 就会走 `load()`；若 18min TTL 已过期，一次点击烧掉约 106.5
+      // 配额单位（forecast + air-quality + elevation 三个请求）。
+      // 免费额度 5000/小时 ≈ 46 次 —— 点十几次就把整站拖进"非实时数据"。
+      //
+      // 数据已在内存里，切换主源只需要重算（纯函数，无网络）。
+      get().recompute();
     } else if (patch.observerHeightM !== undefined) {
       get().recompute();
     }
@@ -137,8 +149,22 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   setObserverHeight: (m) => {
-    set((s) => ({ query: { ...s.query, observerHeightM: Math.round(m) } }));
-    get().recompute();
+    const h = Math.round(m);
+    set((s) => ({ query: { ...s.query, observerHeightM: h } }));
+    // **滑块必须防抖**（第七轮 P1-08）。
+    //
+    // `predictSunset` 在 72h × 3 模型下实测单次 1646ms（本机 Node）。
+    // 上一版每步同步调用：0→2000m 共 201 步，累计 **95.3 秒**主线程占用，
+    // 拖动时页面完全卡死（用户以为崩了）。
+    //
+    // 现在只延后 180ms 触发一次重算：拖动过程中 UI 保持响应，
+    // 停手后 180ms 内出结果。剖面图（buildCrossSection，实测 0.9ms）
+    // 由 RayMarchCard 独立渲染，不受这个防抖影响。
+    if (heightDebounceTimer !== null) clearTimeout(heightDebounceTimer);
+    heightDebounceTimer = setTimeout(() => {
+      heightDebounceTimer = null;
+      get().recompute();
+    }, 180) as unknown as number;
   },
 
   setScrub: (min) => set({ scrubMin: Math.max(-20, Math.min(40, Math.round(min))) }),

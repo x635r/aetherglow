@@ -114,7 +114,7 @@ export function TimelineCard({ p }: { p: SunsetPredictionOutput }) {
           titleColor: '#e8eefb',
           bodyColor: '#a9bad2',
           titleFont: { size: 11, family: 'JetBrains Mono, monospace' },
-          bodyFont: { size: 10.5 },
+          bodyFont: { size: 11 },
           padding: 9,
           cornerRadius: 9,
           boxWidth: 7,
@@ -131,7 +131,7 @@ export function TimelineCard({ p }: { p: SunsetPredictionOutput }) {
           border: { display: false },
           ticks: {
             color: 'rgba(140,158,180,0.8)',
-            font: { size: 9, family: 'JetBrains Mono, monospace' },
+            font: { size: 11, family: 'JetBrains Mono, monospace' },
             maxRotation: 0,
             callback: (_v, i) => {
               const off = p.series[i]?.offsetMin;
@@ -146,7 +146,7 @@ export function TimelineCard({ p }: { p: SunsetPredictionOutput }) {
           border: { display: false },
           ticks: {
             color: 'rgba(140,158,180,0.8)',
-            font: { size: 9, family: 'JetBrains Mono, monospace' },
+            font: { size: 11, family: 'JetBrains Mono, monospace' },
             maxTicksLimit: 5,
             padding: 4,
           },

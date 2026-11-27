@@ -130,6 +130,22 @@ export interface AerosolSample {
    * 必须把 null 语义保留到引擎层，让 available=false + confidence 下降。
    */
   aodValid?: boolean;
+  /**
+   * PM2.5 / PM10 / dust 是否为**真实观测值**（第七轮 P1-05）。
+   *
+   * 上一版这三个字段用 `num(x)` 把 null 填成 **0**，而
+   * `crystalEligible = hasAerosol && A < 0.18 && VIS > 20 && DU < 40 && PM < 25`
+   * —— 0 **完美通过**「DU<40 且 PM<25」。于是"空气质量接口部分失败、
+   * 只有 AOD 可用"时被判成「水晶天 · 饱和度 ×1.25」，而真实 PM2.5 可能 120。
+   * 这是"越缺数据越乐观"的第二个入口（第一个是 AOD 填 0.22，第四轮已修）。
+   *
+   * 缺测时填**气候学中值**（PM2.5 20 / dust 10）而不是 0，并置 false；
+   * `spectral.ts` 的 crystal 判据要求这两个都有效。
+   */
+  pmValid?: boolean;
+  dustValid?: boolean;
+  /** 相对湿度是否真实（空气质量接口的 RH 长期全 null，见第七轮 P2-05） */
+  humidityValid?: boolean;
 }
 
 export interface RingAerosol {
@@ -355,7 +371,7 @@ export interface DualHeadEstimate {
 
 export interface SunsetPredictionOutput {
   // ── 核心量化 ────────────────────────────────
-  /** 鲜艳度指数 0.00 ~ 1.6+（当前数据模型实测可达上限约 1.10） */
+  /** 鲜艳度指数 0.00 ~ 1.6+（当前数据模型实测可达上限约 1.07） */
   vividness: number;
   /** 双头估计（会不会烧 / 烧多大） */
   dual: DualHeadEstimate;

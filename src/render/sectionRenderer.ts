@@ -93,7 +93,6 @@ export function renderSection(
   // 引擎所有高度量都在展平海拔坐标系里，光路的 d²/2R 项已经表达了
   // 地球弯曲；再给地形单独加一次曲率会让地面与光路分处两套坐标系，
   // 撞山交点与计算值对不上。详见第 3 节注释。
-  const curvatureDropKm = (km: number) => (km * km) / (2 * 6371.0088);
   void gain;
 
   const hits: HitRegion[] = [];

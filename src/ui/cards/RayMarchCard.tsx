@@ -39,10 +39,18 @@ export function RayMarchCard() {
   // 加载的 1–2 秒里剖面图会画出完全错误的太阳高度角。
   //
   // 优先用已完成的预测结果（同源快照），没有时才退回当前查询。
+  //
+  // **全部维度必须来自同一个快照**（第七轮 P2-14）。上一版只统一了
+  // point / eventMs，`observerHeightM` 仍直接读 `query` —— 切城市时的
+  // 1–2 秒里会渲染出「新 bundle + 旧高度」。
+  // 现在约定：只要有 `p`，所有维度都从 `p` 取；`p` 为空才整体退回 query。
   const activePoint = p?.point ?? query.point;
   const baseEventMs = p?.eventMs ?? resolved?.eventMs ?? null;
   const activeModel = p?.primaryModel ?? query.primaryModel;
   const activeCot = p?.debug.cotFactor;
+  // renderSection 需要 **MSL**（与 bundle 里的 heightM 同基准），
+  // 而 `query.observerHeightM` 是 AGL。有 `p` 时必须用 `p.observerHeightM`。
+  const activeObserverMsl = p?.observerHeightM ?? query.observerHeightM;
 
   const timeMs = useMemo(() => {
     if (baseEventMs == null) return Date.now();
@@ -73,13 +81,13 @@ export function RayMarchCard() {
       model: activeModel,
       timeMs,
       sunAltitudeDeg: sun.altitude,
-      observerHeightM: query.observerHeightM,
+      observerHeightM: activeObserverMsl,
       focusLevel,
       // 与主评分同源：COT 乘子来自预测结果，平流修正用当前帧太阳方位
       cotFactor: activeCot,
       sightAzimuthDeg: sun.azimuth,
     });
-  }, [bundle, size.w, size.h, activeModel, timeMs, sun.altitude, sun.azimuth, query.observerHeightM, focusLevel, activeCot]);
+  }, [bundle, size.w, size.h, activeModel, timeMs, sun.altitude, sun.azimuth, activeObserverMsl, focusLevel, activeCot]);
 
   useEffect(() => {
     draw();

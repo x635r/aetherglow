@@ -25,7 +25,6 @@
 
 import { clamp } from '../engine/astro';
 import { LEVEL_BY_KEY, RING_KM, TIMELINE_START_MIN, TIMELINE_END_MIN } from '../engine/constants';
-import type { LevelKey } from '../engine/constants';
 import { CLOUD_OVERLAP_DECORR_KM, cloudLitFactor } from '../engine/optics';
 import type { SunMode } from '../engine/types';
 
@@ -295,7 +294,7 @@ export async function fetchEnsembleProbability(
   opts: EnsembleOptions,
   signal?: AbortSignal,
 ): Promise<EnsembleProbability | null> {
-  const { point, eventMs, altitudeAt, tzOffsetSeconds } = opts;
+  const { point, eventMs } = opts;
 
   // 缓存 / 去重（集合请求昂贵，见 ENSEMBLE_QUOTA_COST 注释）
   const cacheKey = `${ENS_CACHE_PREFIX}${point.lat.toFixed(3)}|${point.lon.toFixed(3)}|${new Date(eventMs).toISOString().slice(0, 13)}`;

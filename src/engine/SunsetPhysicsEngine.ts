@@ -41,13 +41,10 @@ import {
 import { GRADE_THEME, GRADES, LEVEL_BY_KEY, LEVEL_KEYS, PRESSURE_LEVELS, RING_KM, STAGE_KNOTS, TIMELINE_END_MIN, TIMELINE_START_MIN } from './constants';
 import type { GradeKey, LevelKey } from './constants';
 import {
-  AIRMASS_CAP,
-  airmassCapForCover,
   aerosolImmersionFactor,
   beamTangentHeightM,
   cloudBetaPerKm,
   CLOUD_ELEMENT_BY_ROLE_KM,
-  cloudLayerDirectTransmittance,
   cloudLayerTau,
   cloudLitFactor,
   cloudPhaseTauFactor,
@@ -58,17 +55,11 @@ import {
   curvatureDropM,
   directSunRgb,
   earthShadowHeightM,
-  effectiveGroundHeightRangeM,
   groundHitDistanceKm,
-  horizonDistanceKm,
   isVisibleFromObserver,
-  levelExtinctionKappa,
   levelFullOpticalDepth,
-  levelVerticalTau,
   pathLengthInBand,
   rayHeightM,
-  slabAirmass,
-  inferCloudOpticalDepth,
   cotCalibrationFactor,
   inferCloudOpticalDepthFromRadiation,
   COT_MIN_SUN_ALT_DEG,
@@ -394,6 +385,14 @@ export interface ProfileRing {
   rh: Partial<Record<LevelKey, number>>;
   /** 该环对观测者的视线是否被地平线切断（云太低太远） */
   visible: Record<LevelKey, boolean>;
+  /**
+   * 该环是否有等压面落在当地地形之下被清零（第七轮 P2-03）。
+   *
+   * 高原站点（昆明 1890m / 西宁 2260m / 拉萨 3650m）的 925 与 850hPa
+   * 全在地下 —— 清零是对的（模式外推值不可信），但 `clearSky` 不能
+   * 因此判成「晴空」：那是「我们不知道」，不是「确定没云」。
+   */
+  anyUnderground?: boolean;
 }
 
 export interface VerticalProfile {
@@ -483,7 +482,22 @@ export function interpolateHourly(
       samples.map(fn),
       samples.map((s) => s.scalarValid?.[field] ?? true),
     );
-    scalarValid[field] = series.values.length > 0;
+    // **有效性必须是「插值点附近有真实观测」**，而不是「序列里存在过」
+    // （第七轮 P2-13）。
+    //
+    // 上一版是 `scalarValid[field] = series.values.length > 0`：72h 序列里
+    // 只要有 1 个非空样本就判 true，而插值结果可能就是那一个常数被外推到整段。
+    // `completeness` 于是把「只有 1/72 有效」的字段算成完整，
+    // `backfillModelScalars` 的 `ownValid` 也会被误导。
+    //
+    // 现在要求：距插值点最近的样本本身有效，且 |Δt| ≤ 90min。
+    if (series.times.length > 0) {
+      let bestDt = Infinity;
+      for (const t of series.times) bestDt = Math.min(bestDt, Math.abs(t - timeMs));
+      scalarValid[field] = bestDt <= 90 * 60000;
+    } else {
+      scalarValid[field] = false;
+    }
     return series.values.length ? samplePiecewise(series.times, series.values, timeMs) : fallback;
   };
   const midWindSpeed = pickScalar('windSpeed500', (s) => s.windSpeed500 ?? 0);
@@ -607,10 +621,16 @@ export function parseVerticalCloudProfile(
       0,
     );
     const undergroundLimitM = ringTerrainM + 20;
+    // 记录「本环是否有等压面被地下判据清零」（第七轮 P2-03）。
+    // 高原站点（昆明 1890m / 西宁 2260m / 拉萨 3650m）的 925 与 850hPa
+    // 全在地下，清零是对的（模式外推值不可信），但 `clearSky` 不能因此
+    // 判成「晴空」—— 那是「我们不知道」，不是「确定没云」。
+    let anyUnderground = false;
 
     for (const k of LEVEL_KEYS) {
       heightM[k] = s.levelHeightM[k];
       const isUnderground = heightM[k] < undergroundLimitM;
+      if (isUnderground) anyUnderground = true;
       // 位于地下：模型外推值不可信，按「无云」处理（而不是当作真实观测）
       cover[k] = isUnderground ? 0 : clamp(s.cloud[k] / 100, 0, 1);
       visible[k] = !isUnderground && isVisibleFromObserver(heightM[k], observerHeightM, r.ringKm);
@@ -619,7 +639,7 @@ export function parseVerticalCloudProfile(
       const h = s.levelHumidity?.[k];
       if (typeof h === 'number') rh[k] = h;
     }
-    return { ringKm: r.ringKm, point: r.point, sample: s, cover, heightM, tempC, rh, visible };
+    return { ringKm: r.ringKm, point: r.point, sample: s, cover, heightM, tempC, rh, visible, anyUnderground };
   });
 
   const near = rings.filter((r) => r.ringKm <= 30);
@@ -752,7 +772,16 @@ export function parseVerticalCloudProfile(
     highIndex,
     // 全部云量缺测时必须保持"未知"，不得解释为晴空 ——
     // 否则"模型一致认为晴空"可能只是"模型一致没数据"（审查 P0-3）。
-    clearSky: anyCloudValid && Math.max(...LEVEL_KEYS.map((k) => cover[k])) < 0.05,
+    //
+    // **地下层被清零时也不得判成晴空**（第七轮 P2-03）：高原站点的
+    // 925/850hPa 全在地下，清零后 `max(cover)` 自然是 0，但那不是"无云"，
+    // 而是"这些层不可观测"。实测昆明 1890m、925 与 850 报 100% 云
+    // （站点实际在云内）时被判成 clearSky=true，tactical 建议
+    // 「全天几乎无云，只有天边余晖渐变…」。
+    clearSky:
+      anyCloudValid &&
+      !rings[0]?.anyUnderground &&
+      Math.max(...LEVEL_KEYS.map((k) => cover[k])) < 0.05,
   };
 }
 
@@ -943,11 +972,42 @@ export function rayMarchingTransmittance(
   const perLevelPathKm: Record<LevelKey, number> = Object.fromEntries(LEVEL_KEYS.map((k) => [k, 0])) as never;
   const levelHeightOf = (k: LevelKey): number => rings[0]?.heightM?.[k] ?? LEVEL_BY_KEY[k].nominalM;
 
-  for (const k of LEVEL_KEYS) {
-    const halfM = LEVEL_THICKNESS_M[k];
+  // **每层的高度带必须互不重叠**（第七轮审查 P0-02）。
+  //
+  // 上一版直接用 `[levelH − half, levelH + half]`，而 `LEVEL_THICKNESS_M`
+  // 的半厚度是按「云属典型厚度」取的，相邻层的中线距离却只有
+  // 1.2–2.2km —— 实测 9 组相邻层**全部重叠**：
+  //
+  //   200∩250=3500m  250∩300=3100m  300∩400=3750m  400∩500=3350m
+  //   500∩600=2800m  600∩700=2600m  700∩850=2700m  850∩925=1570m  925∩1000=1220m
+  //
+  // `pathLengthInBand` 对每层**独立**求区间，于是 9500m 那段光路同时落在
+  // 300hPa 带和 250hPa 带里，两层的 β_eff 各乘一次 —— 同一团空气被
+  // 消光两次。这是第四轮「云隙被算两次」的同类错误，只是从云隙换成了层带。
+  //
+  // 修法：用**相邻层位势高度的中线**划分，保证每个高度只属于一层。
+  // 带宽仍然由 `LEVEL_THICKNESS_M` 控制（保留云属语义），但上界不得超过
+  // 与上层的边界、下界不得低于与下层的边界。
+  const bandOf = (idx: number): { lo: number; hi: number } => {
+    const k = LEVEL_KEYS[idx];
     const levelH = levelHeightOf(k);
-    const lo = Math.max(levelH - halfM, 0);
-    const hi = levelH + halfM;
+    const halfM = LEVEL_THICKNESS_M[k];
+    // LEVEL_KEYS 是自下而上（1000 → 200），所以 idx−1 是**下方**的层、idx+1 是上方
+    const below = idx > 0 ? levelHeightOf(LEVEL_KEYS[idx - 1]) : -Infinity;
+    const above = idx < LEVEL_KEYS.length - 1 ? levelHeightOf(LEVEL_KEYS[idx + 1]) : Infinity;
+    // 中线边界：与相邻层各让一半
+    const floor = Number.isFinite(below) ? (levelH + below) / 2 : Math.max(levelH - halfM, 0);
+    const ceil = Number.isFinite(above) ? (levelH + above) / 2 : levelH + halfM;
+    return {
+      lo: Math.max(floor, 0),
+      hi: Math.min(ceil, levelH + halfM),
+    };
+  };
+
+  for (let idx = 0; idx < LEVEL_KEYS.length; idx++) {
+    const k = LEVEL_KEYS[idx];
+    const { lo, hi } = bandOf(idx);
+    if (hi <= lo) continue;
 
     const { lengthKm, intervals } = pathLengthInBand(targetHeightM, sunAltitudeDeg, lo, hi, maxReach);
     if (!lengthKm || !intervals.length) continue;
@@ -969,7 +1029,9 @@ export function rayMarchingTransmittance(
     const isSelfBand = lo <= targetHeightM && targetHeightM <= hi;
     if (isSelfBand && !includeSelf) continue;
 
-    const thicknessKm = (2 * halfM) / 1000;
+    // 带厚必须用**划分后的实际带宽**，不能用 LEVEL_THICKNESS_M × 2 ——
+    // 否则 β_eff（= τ_full / 厚度）会与实际积分区间不一致。
+    const thicknessKm = (hi - lo) / 1000;
 
     // 云相态修正（2026-11）：同样的冰水路径，冰云的光学厚度只有水云的 1/2~1/3
     // （冰晶有效半径是水滴的 2–3 倍）。用各层温度+RH 动态判别。
@@ -1020,12 +1082,33 @@ export function rayMarchingTransmittance(
     }
   }
 
-  // 降水：沿光路在最近 150km 的强降水额外叠加（用线性插值而非单环取值）
+  // 降水：沿光路做**按路径长度**的梯形积分（第七轮 P2-06）。
+  //
+  // 上一版是 `for (const d of [10,30,60,100,150,220,300,400])`
+  // 每个探测点独立加一份 τ —— 总量正比于**探测点个数**而不是路径长度：
+  // α=−3° 时 maxReach≈91km 只有 3 个点，α=+30° 时 8 个点。
+  // 改 maxRangeKm 或环距就换一个答案，与「同一片大气换采样分辨率
+  // 得同一个答案」这条不变量直接冲突。
+  //
+  // 现在用固定步长（10km）的梯形积分，步长与环距解耦：
+  //   τ_precip = ∫ a(p(d)) dd / 步长归一化
+  // 这样无论 maxReach 是多少，单位路径的惩罚是一致的。
   let precipTau = 0;
-  const precipProbeKm = [10, 30, 60, 100, 150, 220, 300, 400].filter((d) => d <= maxReach);
-  for (const d of precipProbeKm) {
-    const p = precipAtDistance(rings, d);
-    if (p > precipTh) precipTau += (1.1 + Math.min(p, 8) * 0.75) * 0.12;
+  {
+    const stepKm = 10;
+    const reachKm = Math.max(maxReach, 0);
+    if (reachKm > 0) {
+      let prev = precipAtDistance(rings, 0);
+      for (let d = stepKm; d <= reachKm; d += stepKm) {
+        const cur = precipAtDistance(rings, d);
+        // 梯形：两端均值 × 步长，再除以 10km 归一化到「每 10km 一份」
+        const avg = (prev + cur) / 2;
+        if (avg > precipTh) {
+          precipTau += ((1.1 + Math.min(avg, 8) * 0.75) * 0.12 * stepKm) / 10;
+        }
+        prev = cur;
+      }
+    }
   }
 
   // 整条光路的累计光学厚度（各层之和 + 降水）
@@ -1143,11 +1226,24 @@ export function rayMarchingTransmittance(
     // 中点衰减 —— 漫射来自整个半球、平均入射角接近天顶。
     // 不使用掠射的 `perLevelTau`：那是沿 80km 水平斜程的 τ，
     // 用它会把云块压成全黑，同样错。
+    //
+    // **但必须带上 phaseFactor 与 cotFactor**（第七轮 P1-06）。
+    // 上一版这里直接用 `levelFullOpticalDepth(k)`，而直射通道用的是
+    // `cloudBetaPerKm × phaseFactor × cotFactor` —— 同一层两套消光。
+    // 后果：同一个 300hPa 卷云层，直射有效 τ=0.230（冰相 0.379 × COT 0.70），
+    // 漫射却按 0.865 的静态 τ 算 —— 冰云在漫射通道被当成水云。
+    // 「冰云是画布、水云是灰幕」这条核心卖点只在直射通道成立；
+    // 而太阳高度 −3°~0°、漫射权重 0.7~0.95 的时段恰恰是漫射主导。
+    const verticalTauOf = (k: LevelKey): number => {
+      const c = clamp(perLevelCover[k], 0, 1);
+      if (c <= 0) return 0;
+      const phase = cloudPhaseTauFactor(rings[0]?.tempC?.[k], rings[0]?.rh?.[k]);
+      return levelFullOpticalDepth(k) * c * phase * cotFactor;
+    };
     const diffusiveTransmission = (k: LevelKey): number => {
       const c = clamp(perLevelCover[k], 0, 1);
       if (c <= 0) return 1;
-      const tauHalf = levelFullOpticalDepth(k) * c * 0.5;
-      return (1 - c) + c * Math.exp(-tauHalf);
+      return (1 - c) + c * Math.exp(-0.5 * verticalTauOf(k));
     };
 
     for (const other of LEVEL_KEYS) {
@@ -1185,7 +1281,8 @@ export function rayMarchingTransmittance(
     const cSelf = clamp(perLevelCover[target], 0, 1);
     if (cSelf > 0.02) {
       const gapClosed = smoothstep(0.7, 1.0, cSelf);
-      const tauVert = levelFullOpticalDepth(target) * cSelf;
+      // 与其它层同源：带 phase / cot 的垂直 τ（第七轮 P1-06）
+      const tauVert = verticalTauOf(target);
       skyOpening *= 1 - gapClosed * (1 - Math.exp(-tauVert));
     }
     const w = diffuseWeight(sunAltitudeDeg);
@@ -1203,7 +1300,6 @@ export function rayMarchingTransmittance(
 
   // ── 4. 采样站：给绘图用 ──
   const stations: RayStation[] = [];
-  const ringKmArr = rings.map((r) => r.ringKm);
   for (const ring of rings) {
     const d = ring.ringKm;
     if (d > maxReach + 1e-6) {
@@ -1230,29 +1326,36 @@ export function rayMarchingTransmittance(
       }
     }
 
-    // **必须与主评分同源**：直接调用 `cloudLayerDirectTransmittance`，
-    // 不再自己拼一套 slabAirmass + 1−c+c·exp 的旧公式。
+    // **同源修法**（第七轮 P1-02）：
     //
-    // 上一版这里用 `levelFullOpticalDepth(k) * X * phaseFactor`（面积平均 τ），
-    // 再套 `1−c+c·exp(−τ)`：与主评分的 β_eff 口径完全不同，于是页面上
-    // 「逐层透过」显示 0.79，而「光路环衰减」显示 0.00 —— 相差 100 倍。
+    // 上一版这里用 `ring.cover[k]`（该环点云量）+ 自己的 `selfScale` 重算一遍 τ，
+    // 而主评分用 `perLevelCover[k]`（沿光路距离加权）+ `perLevelTau[k]`。
+    // 两者在云量有水平梯度时不同；更糟的是 0km 环的 `pathLengthInBand(dMax=0)`
+    // 恒返回空 → `tToHere` 恒等于 **1.000**，与云量完全无关。
+    // 线上后果：同一屏 `DiagnosticsCard` 的「光路环衰减」显示 0.75，
+    // 剖面图 tooltip 的站点 T 显示 1.00 —— 同一 0km 环两个数。
+    //
+    // 现在直接复用主评分的 `perLevelTau`，按该层在 [0, d] 内的路径占比缩放。
+    // 语义明确化：
+    //   · station.transmittance = 「从观测者到该环、沿途云幕累积后剩余的份额」
+    //     —— 0km 时即本地头顶云幕的透过率（= refLevel 的 perLevelTransmittance
+    //     在无上游云时退化为 1，这是正确的：观测者脚下没有"沿途"）
+    //   · RingReport.transmittance = 「若该环有云，它自己被点亮多少」
+    //     —— 各环独立光路，见 evaluateLayer
+    // 两者本来就不是同一个量；修的是**同一个量不再有两种算法**。
     let tauToHere = 0;
     let tToHere = Math.exp(-precipTau);
-    for (const k of LEVEL_KEYS) {
-      const halfM = LEVEL_THICKNESS_M[k];
-      const h = ring.heightM[k];
-      const lo = Math.max(h - halfM, 0);
-      const hi = h + halfM;
-      const { lengthKm } = pathLengthInBand(targetHeightM, sunAltitudeDeg, lo, hi, d);
-      if (lengthKm <= 0) continue;
-      const c = clamp(ring.cover[k], 0, 1);
-      if (c <= 0.02) continue;
-      const thicknessKm = (2 * halfM) / 1000;
-      const selfBand = lo <= targetHeightM && targetHeightM <= hi;
-      const selfScale = selfBand ? Math.min(lengthKm, thicknessKm * 2) : lengthKm;
-      const phaseFactor = cloudPhaseTauFactor(ring.tempC?.[k], ring.rh?.[k]);
-      const betaBlock = cloudBetaPerKm(k, thicknessKm) * phaseFactor * cotFactor;
-      const tauBlock = cloudLayerTau(c, selfScale, betaBlock, CLOUD_ELEMENT_BY_ROLE_KM[ROLE_OF(k)]);
+    for (let idx = 0; idx < LEVEL_KEYS.length; idx++) {
+      const k = LEVEL_KEYS[idx];
+      if (perLevelPathKm[k] <= 0) continue;
+      if (perLevelCover[k] <= 0.02) continue;
+      // **必须用与主评分同一套 `bandOf` 边界**，否则长度算不到、frac 恒为 1。
+      const band = bandOf(idx);
+      if (band.hi <= band.lo) continue;
+      const { lengthKm } = pathLengthInBand(targetHeightM, sunAltitudeDeg, band.lo, band.hi, d);
+      const frac = perLevelPathKm[k] > 0 ? clamp(lengthKm / perLevelPathKm[k], 0, 1) : 0;
+      if (frac <= 0) continue;
+      const tauBlock = perLevelTau[k] * frac;
       tauToHere += tauBlock;
       tToHere *= Math.exp(-tauBlock);
     }
@@ -1333,6 +1436,11 @@ export interface SpectralInput {
   ozoneColumnDu?: number;
   /** 该臭氧值是否为实测 */
   ozoneMeasured?: boolean;
+  /**
+   * PM2.5 / dust 是否为本模型**真实观测**（第七轮 P1-05）。
+   * 缺测时不允许进入 crystal 判定 —— 见 `evaluateSpectral` 的注释。
+   */
+  particulateMeasured?: boolean;
 }
 
 export function calculateSpectralExtinction(input: SpectralInput): SpectralReport {
@@ -1350,6 +1458,7 @@ export function calculateSpectralExtinction(input: SpectralInput): SpectralRepor
     input.totalColumnWaterVapour,
     input.ozoneColumnDu ?? 300,
     input.ozoneMeasured ?? false,
+    input.particulateMeasured ?? true,
   );
 }
 
@@ -1364,7 +1473,18 @@ export function sampleAerosol(
   bundle: ForecastBundle,
   model: ModelId,
   timeMs: number,
-): { aod: number; pm25: number; dust: number; pm10: number; humidity: number; aerosolAvailable: boolean } {
+): {
+  aod: number;
+  pm25: number;
+  dust: number;
+  pm10: number;
+  humidity: number;
+  aerosolAvailable: boolean;
+  /** PM2.5 与 dust 是否都为本模型真实观测（第七轮 P1-05） */
+  particulateMeasured: boolean;
+  /** 相对湿度是否为真实观测（第七轮 P2-05） */
+  humidityMeasured: boolean;
+} {
   const near = bundle.models[model].aerosol.filter((r) => r.ringKm <= 30);
   const list = near.length ? near : bundle.models[model].aerosol;
   const acc = { aod: 0, pm25: 0, dust: 0, pm10: 0, humidity: 0 };
@@ -1395,6 +1515,24 @@ export function sampleAerosol(
     if (aodValidNear(r.samples, timeMs)) validWeight += r.ringKm === 0 ? 0.66 : 0.34;
   }
   const aerosolAvailable = sampled > 0 && wSum > 0 && validWeight >= wSum * 0.5;
+  // PM / dust / RH 的有效性用同样的近场加权判据（第七轮 P1-05 / P2-05）。
+  // 缺测时 `buildAerosol` 填的是气候学中值（PM2.5 20 / dust 10 / RH 55）
+  // 并置 false，所以这里必须单独统计 —— 否则水晶天判据会把"编的值"当实测。
+  let pmValidWeight = 0;
+  let dustValidWeight = 0;
+  let rhValidWeight = 0;
+  for (const r of list) {
+    if (!r.samples.length) continue;
+    const w = r.ringKm === 0 ? 0.66 : 0.34;
+    const near = nearestAerosolSample(r.samples, timeMs);
+    if (near && Math.abs(near.timeMs - timeMs) <= 90 * 60000) {
+      // 有效性标记缺省视为 true（旧缓存没有这些字段）
+      if (near.pmValid ?? true) pmValidWeight += w;
+      if (near.dustValid ?? true) dustValidWeight += w;
+      if (near.humidityValid ?? true) rhValidWeight += w;
+    }
+  }
+  const halfWeight = wSum * 0.5;
   wSum = wSum || 1;
   return {
     aod: acc.aod / wSum,
@@ -1403,7 +1541,23 @@ export function sampleAerosol(
     pm10: acc.pm10 / wSum,
     humidity: acc.humidity / wSum,
     aerosolAvailable,
+    particulateMeasured: pmValidWeight >= halfWeight && dustValidWeight >= halfWeight,
+    humidityMeasured: rhValidWeight >= halfWeight,
   };
+}
+
+/** 距目标时刻最近的气溶胶样本（不插值，只用于有效性判定） */
+function nearestAerosolSample(samples: AerosolSample[], timeMs: number): AerosolSample | null {
+  let best: AerosolSample | null = null;
+  let bestDt = Infinity;
+  for (const s of samples) {
+    const dt = Math.abs(s.timeMs - timeMs);
+    if (dt < bestDt) {
+      bestDt = dt;
+      best = s;
+    }
+  }
+  return best;
 }
 
 /** 目标时刻 ±90min 内是否存在真实 AOD 观测 */
@@ -1562,7 +1716,6 @@ function evaluateLayer(
   role: Role,
   sunAltitudeDeg: number,
   terrainM: number[],
-  observerHeightM: number,
   cloudSea: { active: boolean; lowCover: number },
   rayCache?: Map<string, RayMarchResult>,
   /** 550nm AOD —— 用于「气溶胶抬升有效地面」修正 */
@@ -1578,7 +1731,6 @@ function evaluateLayer(
   /** 每一环自己的评分与受光透过率（供环报告与主评分同源，审查 P1） */
   ringScores: Array<{ ringKm: number; score: number; transmittance: number; terrainBlocked: boolean }>;
 } {
-  const heightM = profile.local.heightM[levelKey];
   if (!profile.rings.length) {
     // 上游完全无数据时返回有限零贡献，不能在 rayForRing(0) 解引用首环。
     return {
@@ -1776,13 +1928,16 @@ function evaluateSnapshot(
     humidity,
     visibilityKm: visKm,
     aerosolAvailable: aer.aerosolAvailable,
+    // PM / dust 缺测时不得判水晶天（第七轮 P1-05）
+    particulateMeasured: aer.particulateMeasured,
     totalColumnWaterVapour: profile.local.totalColumnWaterVapour ?? undefined,
     ozoneColumnDu,
     ozoneMeasured,
   });
 
   // 逐帧否决条件要先算 —— 云海反转会改写低云层的 lit/cover。
-  const guards = frameGuardsOf(profile, observerMslM, humidity);
+  // 传入 `aer.aod`：能见度缺测时用它反演有效能见度（第七轮 P1-03）。
+  const guards = frameGuardsOf(profile, observerMslM, aer.aod);
   const cloudSea = { active: guards.cloudSeaActive, lowCover: guards.cloudSeaLowCover };
 
   // ── 云光学厚度反演（COT）──
@@ -1848,7 +2003,7 @@ function evaluateSnapshot(
     const nearCover = profile.local.cover[lk];
     const heightM = profile.local.heightM[lk];
 
-    const ev = evaluateLayer(profile, lk, role, sunAltitudeDeg, terrainM, observerMslM, cloudSea, rayCache, aer.aod, cotFactor);
+    const ev = evaluateLayer(profile, lk, role, sunAltitudeDeg, terrainM, cloudSea, rayCache, aer.aod, cotFactor);
 
     // 该层「被点亮且看得见的那部分天空占比」
     const screen = ev.best.score;
@@ -2083,7 +2238,14 @@ export interface FrameGuards {
 function frameGuardsOf(
   profile: VerticalProfile,
   observerMslM: number,
-  aerHumanity: number,
+  /**
+   * 本帧 550nm AOD —— 能见度缺测时用它反演有效能见度。
+   *
+   * 必须由调用方传入真实值：上一版在内部硬编码 `0.22`，而 ECMWF/ICON
+   * 的 visibility 恒为 null，于是默认主源永远拿气候学 AOD 去判霾，
+   * AOD 0.9 的重霾天被判成"能见度良好"（第七轮 P1-03）。
+   */
+  aod = 0.1,
 ): FrameGuards {
   const lowTopM = Math.max(profile.local.heightM['925'], profile.local.heightM['850']);
   const lowCoverLocal = Math.max(profile.local.cover['925'], profile.local.cover['850']);
@@ -2132,11 +2294,41 @@ function frameGuardsOf(
   // 反过来边界层 3km 的深霾，再怎么抬机位也没用。
   // 这直接对应 SunsetBot 教程里的「垂直逃逸」表：气溶胶标高 0.5km 时
   // 抬升 500m 可减少 63% 的气柱，标高 4km 时只减少 12%。
-  const effVisM = visM > 0 ? visM : visibilityFromAod(0.22, profile.local.humidity) * 1000;
-  // 观测者是否在边界层之上（+150m 余量），是则应显著减轻霾惩罚
-  const aboveBoundaryLayer = boundaryLayerM > 0 && observerMslM > boundaryLayerM + 150;
+  // **能见度缺测时用本帧真实 AOD 反演，不能用硬编码 0.22**（第七轮 P1-03）。
+  //
+  // 上一版写的是 `visibilityFromAod(0.22, rh)` —— 0.22 是气候学中值，
+  // 与这一帧的 AOD 完全无关。而 ECMWF / ICON 的 `visibility` 实测恒为 null
+  // （README 自己也记了这一条），所以**默认主源永远走这条分支**：
+  // AOD 0.9、RH 85 的重霾天，被反演成"能见度良好"，hazeLock 不触发，
+  // 页面顶部显示「✓ 光路通畅」而实际肉眼一片灰白。
+  const effVisM = visM > 0 ? visM : visibilityFromAod(aod, profile.local.humidity) * 1000;
+  // **观测者是否在边界层之上，必须用 AGL 比较**（第七轮 P1-04）。
+  //
+  // `boundary_layer_height` 是离地高度（AGL，气象惯例 / Open-Meteo 同义），
+  // 而 `observerMslM` 是海拔（MSL）。上一版直接比：拉萨地面 3650m
+  // + BLH 900m → `3650 > 1050` 恒成立 → aboveBoundaryLayer 恒为 true
+  // → 全部高原站点的霾/雾否决**整条失效**（实测拉萨 3650m + vis 2km
+  // 判 veto=none，而海平面同条件判 veto=haze）。
+  //
+  // 这是本项目历史上第 4 次 MSL/AGL 混淆（前三次：有效地面高度、
+  // TacticalCard 云底、气溶胶标高）。`observerAglM` 已在上面定义。
+  const aboveBoundaryLayer = boundaryLayerM > 0 && observerAglM > boundaryLayerM + 150;
   const hazeLock = !cloudSeaActive && !lowLock && effVisM > 0 && effVisM < 3000 && !aboveBoundaryLayer;
-  const fogLock = !cloudSeaActive && !lowLock && !hazeLock && visM > 0 && visM < 3000 && profile.local.humidity > 90;
+  // 雾的判据必须**先于**霾且更严格（第七轮 P2-02）。
+  //
+  // 上一版 `fogLock = ... && !hazeLock && visM > 0 && visM < 3000 && RH > 90`：
+  // · `!hazeLock` 前置使 fog 在能见度可用时**永远被 haze 抢走**
+  //   （实测 vis 500m / RH 96 判 haze，不是 fog）；
+  // · hazeLock 被 aboveBoundaryLayer 抑制后 fog 才轮到 —— 语义正好相反，
+  //   实测"机位 3000m AGL、BLH 500m（人已在霾层之上）"反而报「晨雾锁死」。
+  // 现在：fog 用更严的门槛（RH > 95 且 vis < 1000）且同样受 aboveBoundaryLayer 抑制。
+  const fogLock =
+    !cloudSeaActive &&
+    !lowLock &&
+    !aboveBoundaryLayer &&
+    visM > 0 &&
+    visM < 1000 &&
+    profile.local.humidity > 95;
 
   const overcastLock =
     !cloudSeaActive &&
@@ -2214,7 +2406,28 @@ function vividnessOf(
   //  · 不可测（深暮光三通道全部 underflow）时用光束穿透深度接管 ——
   //    越贴地平线气柱越长、纯度越高。这是物理量，不是补丁。
   //  · 保证连续：两者在 measurable 边界处都趋近 1.0（r/b 极大 / 深度极小）
-  const purityFromRatio = clamp(Math.log10(Math.max(redBlue, 1)) / Math.log10(6), 0, 1);
+  // **纯度映射必须在整个暮光窗口内保持动态范围**（第七轮 P1-01）。
+  //
+  // 上一版是 `clamp(log10(r/b) / log10(6), 0, 1)`：分母 log10(6)≈0.778，
+  // 而日落窗口内实测 r/b = 11.3（α=0°）→ 19.4（−1°）→ 82.9（−3°），
+  // log10 分别是 1.05 / 1.29 / 1.92 —— **全部 > 0.778，恒等于 1.000**。
+  // 于是那 26% 的乘子在整个关键时段是个常数，完全没有动态范围：
+  // 「色相/纯度进入评分」这句话在数值上不成立。
+  //
+  // 改成对 ln(r/b) 的分段 logistic：
+  //   · r/b =  1 → 0.00（灰白，无纯度）
+  //   · r/b =  4 → 0.42
+  //   · r/b = 11 → 0.74（α=0°，金黄）
+  //   · r/b = 20 → 0.87（α=−1°，橙红）
+  //   · r/b = 83 → 1.00（α=−3°，绯红，接近饱和）
+  // 上端在 r/b≈80 处才真正饱和 —— 这是肉眼已难分辨的红端，
+  // 而不是上一版在 r/b=6 就提前锁死。
+  const purityFromRatio = (() => {
+    const ratio = Math.max(redBlue, 1);
+    const lnR = Math.log(ratio);
+    // logistic(中心 ln(12)≈2.48、尺度 1.15)：单调、连续、两端平滑
+    return clamp(1 / (1 + Math.exp(-(lnR - 2.4849) / 1.15)), 0, 1);
+  })();
   // 取 0.35 次方把「越贴地平线」的陡峭变化压平：beamDepth 在掠射端很快触顶 1，
   // 若直接用 (1-depth) 线性，会在两帧之间从 1.0 摔到 0.0 —— 断崖的最后一处来源。
   const purityFromDepth = Math.pow(clamp(1 - beamDepth, 0, 1), 0.35);
@@ -2249,11 +2462,16 @@ function vividnessOf(
   //   · 洁净天空 · 45% 黄金层        → 0.901（大烧）
   //   · 卷云+高积云双层 · 大烧典型    → 0.878（大烧）
   //   · 纯净卷云满铺 · 紫霞型        → 0.530（中烧）
-  //   · 网格搜索绝对上限              → 1.101（大烧上沿）
+  //   · 网格搜索绝对上限              → 1.0665（大烧上沿，第七轮实测）
   //   · 低云满铺 / 整层阴天          → 0.010 / 0.063（无烧 ~ 微烧）
   //
   // 改注释里的锚点前先跑那两个脚本 —— 手写的数字会和物理一起过期。
-  const VIVIDNESS_SCALE = 1.31;
+  // **2026-11 第七轮重标定**：`purity` 从「r/b≥6 饱和」改成连续 logistic 后，
+  // 整个关键时段不再恒为 1.000，而是 0.74–0.95 浮动，于是复合物理量整体
+  // 下降约 8%。实测可行缩放区间是 [1.0005, 1.3001]，取 1.32 留出
+  // 上沿余量（1.31×1.0005≈1.31，1.31×1.30≈1.70 —— 这里取略高于下沿的值，
+  // 让十个锚点都落在区间中段而不是贴边）。
+  const VIVIDNESS_SCALE = 1.32;
   let v = VIVIDNESS_SCALE * sum * stage * spectral.saturationGain * spectral.hazePenalty * purity * snap.observedContrast;
 
   if (guards.lowLock) v *= 0.30;
@@ -2286,8 +2504,31 @@ function skyTheme(spectral: SpectralReport, grade: GradeKey, meanHue: number): S
   if (spectral.tone === 'hazy') toneName = '浑浊灰橙';
   else if (spectral.tone === 'dusty') toneName = '沙尘铜黄';
   else if (grade === 'none') toneName = '阴天灰';
-  else if (grade === 'epic' || grade === 'extreme') toneName = meanHue < 18 ? '绯红烈焰' : '紫粉烈焰';
-  else if (grade === 'faint' || grade === 'minor') toneName = '淡玫瑰金';
+  // **hue 判定必须对所有「会烧」的档生效**（第七轮 P1-01）。
+  //
+  // 上一版只给 `epic` / `extreme` 用 meanHue 区分绯红与紫粉，
+  // 而本引擎实测 V 上限只有 **1.2088**，extreme 要求 V > 1.5 ——
+  // 该分支**永不进入**。于是 Path 2 的色相、臭氧 Chappuis 的色相、
+  // `toneName` 的绯红/紫粉判定全都是死路径：
+  // 用户看到的「紫霞二烧」实际来自 afterglowProbability 这个独立标量，
+  // 与「不是特判，是几何必然」的叙事有落差。
+  //
+  // 改为按 hue 三档（<22° 绯红 / 22–32° 金橙 / >32° 紫粉），
+  // 从 `moderatePlus` 起生效（此时光谱才有足够的信噪比）：
+  //   · hue 由 `beam.rgb` 的色相角导出，直接反映 Path 1 的红移程度
+  //   · 紫粉档来自臭氧 Chappuis 吃掉红光后的相对蓝紫抬升
+  else if (
+    grade === 'moderatePlus' ||
+    grade === 'majorLow' ||
+    grade === 'major' ||
+    grade === 'premium' ||
+    grade === 'extreme' ||
+    grade === 'epic'
+  ) {
+    toneName = meanHue < 22 ? '绯红烈焰' : meanHue < 32 ? '金橙' : '紫粉烈焰';
+  } else if (grade === 'faint' || grade === 'minor') {
+    toneName = '淡玫瑰金';
+  }
 
   return {
     key: grade,
@@ -2446,7 +2687,6 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
   // ── 事件时刻静态诊断 ──
   const eventProfile0 = parseVerticalCloudProfile(bundle, primaryModel, eventMs, observerMslM);
   const cloudBase = eventProfile0.cloudBaseM;
-  const visM = eventProfile0.local.visibilityM;
 
   // 「低云锁死 / 雾锁 / 整层阴天 / 云墙 / 地形切断」等否决条件已全部改为
   // **逐帧逐模型**（在 evaluateSnapshot 里对当前帧、当前模型自己的剖面求值，
@@ -3096,8 +3336,14 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
   //
   // 用归一化峰值鲜艳度 `vNorm = peakVividness / VIVIDNESS_KNEE` 做自变量：
   //   · 它已经包含 veto、雾霾惩罚、散射照明、并集合成
-  //   · 逻辑斯蒂中心取 0.35（≈"小烧"下沿），斜率使 0.2→0.5 区间平滑过渡
-  // 门槛对应：V<0.05 概率 <5%，V≈0.2 概率 ~35%，V>0.5 概率 >75%
+  //   · 逻辑斯蒂中心取 0.42，斜率 0.17
+  //
+  // **实际曲线（第七轮核对，与上一版注释不符）**：
+  //   V=0.03 → 10.4%   V=0.05 → 12.6%   V=0.2 → 41.8%   V=0.5 → 94.7%
+  // 上一版注释写的是「V<0.05 概率 <5%，V≈0.2 概率 ~35%，V>0.5 概率 >75%」——
+  // 那组数字对应 center=0.56 / slope=0.32，与实际代码差 1.2–2.7 倍。
+  // 这里如实记录实测值；接线校准（tools/validate.ts 拟合出的系数）之前，
+  // `dual.calibration` 必须保持 0，UI 也要标明这是未校准估计。
   const VIVIDNESS_KNEE = 0.55;
   const vNorm = clamp(timeline.peakVividness / VIVIDNESS_KNEE, 0, 1.6);
   let burnProbability = 1 / (1 + Math.exp(-(vNorm - 0.42) / 0.17));

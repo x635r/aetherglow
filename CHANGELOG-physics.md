@@ -1076,3 +1076,121 @@ Row4 诊断工作台 6 · Row5 热力 4 + 方法 8。
 - `tsx scratch/r4-probe.ts`：NEW-01 三种构型全部符合物理
 - 浏览器 1440px / 375px 实测：右轴 `1000` 完整、InfoTip `clippers=[]`、
   最小字号 11.0px、无横向溢出
+
+---
+
+## 第七轮：全量代码审查（32 项）+ 修复
+
+子代理对 `aca6fd1` 做了完整逐文件审查（读完全部引擎/数据/UI/测试源码），
+给出 2 项 P0 + 9 项 P1 + 13 项 P2。我独立复核了 2 个 P0 和 4 个一行级 P1，
+**全部属实**。本轮修复 21 项，其余按「实测驳回」或「误报」处理并记录理由。
+
+### P0
+
+**P0-01 臭氧气团方向反了：正午吸收比黄昏更强**
+
+`ozoneShellAirmass(tangentHeightM)` 接收 `beamTangentHeightM(cloudMslM, α)`，
+而该函数在 `α ≥ 0` 时**直接返回云高本身**（`optics.ts:187`），不随 α 变化。
+后果：α 从 +60° 到 0° 全程 tangent 恒为 4200m → 气团恒为 **13.42**；
+α < 0 时 tangent 下降 → 气团降到 12.06，即**太阳越低臭氧吸收越少**。
+
+改为按球壳弦长积分：
+```
+X = |√((R+z₂)²−b²) − √((R+z₁)²−b²)| / (z₂−z₁),  b = (R+h_cloud)·cos(α)
+```
+实测修复后：α=90° → 1.00、α=30° → 1.98、α=10° → 5.31、α=0° → 13.55。
+DU 220 vs 550 在 α=10° 时 r 通道差 **18%**（修复前 0%）。
+
+**P0-02 相邻等压面厚度带全部重叠，同一段空气被消光两次**
+
+`LEVEL_THICKNESS_M` 的半厚度按「云属典型厚度」取，而相邻层中线距离只有
+1.2–2.2km —— 实测 9 组相邻层**全部重叠**：
+
+```
+200∩250=3500m  250∩300=3100m  300∩400=3750m  400∩500=3350m
+500∩600=2800m  600∩700=2600m  700∩850=2700m  850∩925=1570m  925∩1000=1220m
+```
+
+`pathLengthInBand` 对每层独立求区间，于是 9500m 那段光路同时落在 300hPa
+和 250hPa 带里，两层 β_eff 各乘一次。这是第四轮「云隙被算两次」的同型错误。
+
+修法：新增 `bandOf(idx)`，用**相邻层位势高度的中线**划分，保证每个高度
+只属于一层；带厚改用划分后的实际带宽（否则 β_eff 与实际积分区间不一致）。
+新增不变量测试：10 层两两区间重叠长度必须为 0。
+
+### P1
+
+- **P1-01 色相链路失效**：`purityFromRatio = clamp(log10(r/b)/log10(6), 0, 1)`
+  在日落窗口（实测 r/b = 11.3 / 19.4 / 82.9）**恒等于 1.000**，那 26% 的
+  乘子完全无动态范围；`meanHue` 唯一消费者是 `extreme/epic` 分支，
+  而 V 上限实测 1.07 —— 该分支永不进入。
+  改为对 ln(r/b) 的分段 logistic（r/b=4→0.42、11→0.74、20→0.87、83→1.00），
+  并让 `toneName` 的绯红/金橙/紫粉判定从 `moderatePlus` 起生效。
+- **P1-02 station T 与 RingReport T 口径分裂**：`stations` 用 `ring.cover[k]`
+  加自己的 selfScale 重算一遍 τ，且 0km 环的 `pathLengthInBand(dMax=0)`
+  恒返回空 → T 恒为 **1.000**（与云量无关），而同屏 RingReport 显示 0.75。
+  改为复用主评分的 `perLevelTau`，按路径占比缩放。
+- **P1-03 能见度缺测用硬编码 0.22**：ECMWF/ICON 的 `visibility` 恒为 null，
+  默认主源永远走这条分支 —— AOD 1.5 的重霾被反演成 17.6km「能见度良好」。
+  改为传入本帧真实 `aer.aod`。
+  **诚实说明**：修复后 AOD 0.9 反演 4.31km，仍高于 3000m 阈值不触发 haze；
+  只有 AOD ≳ 1.2 才会改变否决判定。这个修复缩小了盲区，但没消除
+  「AOD 0.5–0.9 的霾不触发 veto」这个问题 —— 那是阈值本身的标定问题。
+- **P1-04 BLH 用 AGL 与 MSL 比较**：`observerMslM > boundaryLayerM + 150`，
+  而 BLH 是离地高度。拉萨 3650m + BLH 900m → 恒 true → 高原霾/雾否决
+  整条失效。改用 `observerAglM`。这是本项目史第 4 次 MSL/AGL 混淆。
+- **P1-05 PM/dust 缺测填 0 → 判水晶天**：`crystalEligible` 的
+  `DU < 40 && PM < 25` 被 0 完美通过。改为缺测填气候学中值（PM2.5 20 /
+  dust 10）并标 `pmValid/dustValid`，crystal 要求两者都有效。
+- **P1-06 漫射通道口径分裂**：直射用 `phaseFactor × cotFactor`，漫射用
+  `levelFullOpticalDepth(k)` 静态值。现已统一为 `verticalTauOf(k)`。
+- **P1-07 切主源触发全量重发**：`primaryModel` 与 `models` 一起走 `load()`，
+  点一次模型圆点可能烧掉 106.5 配额单位。改为 `recompute()`。
+- **P1-08 滑块阻塞主线程**：`setObserverHeight` 每步同步 `recompute`，
+  实测 1646ms/次、201 步全扫 **95.3 秒**。加 180ms 防抖。
+- **P1-09 无 golden 基线**：新增 `tests/golden.test.ts`，冻结 10 个场景的
+  精确值（容差 5e-4）+ `GOLDEN_CHANGELOG` + 灵敏度自检。
+  **实测验证**：把 `VIVIDNESS_SCALE` 改 +1% 后 10 项全部失败。
+
+### 实测驳回 / 误报
+
+- **P2-01「微物理被 D≤L 分支吞掉」**：审查称相态对 V 只有 1.0% 影响。
+  实测**全液态 vs 全冰差 10.31%**（probe `scratch/r7-p201.ts`）。
+  `T = (1−c) + c·e^(−βD)` 是**正确的破碎云物理**（穿过云块才消光，
+  穿过云隙全透），不是 bug。不改代码。
+- **P2-04「recompute 每次重发 ozone/ensemble」**：误报。两者都挂在
+  `load()` 里，`recompute()` 是纯重算，不碰网络。
+- **P2-06 降水 τ 依赖探测点个数**：属实且已改。改为 10km 固定步长梯形积分，
+  与 `maxRange` 解耦。
+- **P2-13 `scalarValid` 语义**：属实且已改。从「序列里存在过有效值」
+  改为「距插值点最近的有效样本 |Δt| ≤ 90min」。
+- **P2 死导入**：`tsc --noUnusedLocals --noUnusedParameters` 实测 23 处
+  （14 个死导入 + 4 个未使用参数 + 测试文件 5 处），全部清理，
+  并把这两个开关**写进 tsconfig** 防止复发。
+  `slabAirmass` 家族仍被单测锁定（说明是有意保留的单元），
+  标记 `@deprecated` 而不是删除。
+
+### 前端
+
+- Chart.js 刻度 9px → **11px**（此前逃过了 DOM 字号审计，因为画在 canvas 上）
+- 页脚 `text-slate-700`（1.96:1）→ `slate-400`（7.9:1）
+- `DiagnosticsStudio` 补完整 ARIA tabs 模式：`aria-controls`、
+  roving tabindex、←/→/Home/End 键导航。浏览器实测方向键切换生效。
+- `RayMarchCard` 的 `observerHeightM` 改为从 `p` 派生（此前直接读 `query`，
+  切城市时会出现「新 bundle + 旧高度」）
+
+### 重标定
+
+`purity` 从饱和改为连续后，复合物理量整体下降约 8%。
+`VIVIDNESS_SCALE` 1.31 → **1.32**（实测可行缩放区间 [1.0005, 1.3001]）。
+网格搜索上限从 1.2088 回落到 **1.0665** —— 旧上限里有相当一部分是纯度虚高。
+
+### 验证
+
+- `npm.cmd test`：11 文件 / **323** 项全通过（新增 golden 13 项 + 回归 6 项）
+- `npm.cmd run typecheck`：通过，且已开启 `noUnusedLocals/noUnusedParameters`
+- `npm.cmd run build`：452.59 kB / gzip 157.88 kB
+- 10 个校准锚点全部在区间内（数值与 golden 基线一致到 4 位小数）
+- golden 灵敏度实测：`VIVIDNESS_SCALE` +1% → 10 项全部失败
+- 浏览器 1280px：DOM 最小字号 11px、InfoTip `clippers=[]`、ARIA tabs 完整、
+  方向键切换生效、`scrollWidth` 1271 < 1280

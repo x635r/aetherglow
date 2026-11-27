@@ -6,6 +6,7 @@ import {
   rayMarchingTransmittance,
 } from '../src/engine/SunsetPhysicsEngine';
 import { evaluateSpectral } from '../src/engine/spectral';
+import { directSunRgb, ozoneShellAirmass } from '../src/engine/optics';
 import { LEVEL_KEYS } from '../src/engine/constants';
 import type { LevelKey } from '../src/engine/constants';
 import type { ForecastBundle, ModelId } from '../src/engine/types';
@@ -327,5 +328,88 @@ describe('审查修复：NEW-02 远端外推的注释必须与实现一致', () 
     for (let i = 1; i < vis.length; i++) {
       expect(vis[i].transmittance).toBeLessThanOrEqual(vis[i - 1].transmittance + 1e-9);
     }
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// 第七轮审查（全量代码审查）
+// ═══════════════════════════════════════════════════════════════════════
+
+describe('审查修复：P0-01 臭氧球壳气团方向', () => {
+  it('气团必须随太阳下沉单调增大，正午最小', () => {
+    const zen = ozoneShellAirmass(4200, 90);
+    const mid = ozoneShellAirmass(4200, 30);
+    const low = ozoneShellAirmass(4200, 0);
+    // 上一版在 α≥0 时恒为 13.42（切点高度不随 α 变化）
+    expect(zen).toBeCloseTo(1, 1);
+    expect(mid).toBeGreaterThan(zen);
+    expect(low).toBeGreaterThan(mid);
+    // 正午必须接近垂直穿越（不是 13 倍）
+    expect(zen).toBeLessThan(1.3);
+    expect(low).toBeGreaterThan(10);
+  });
+
+  it('臭氧总柱量增加必须吃掉更多红光（r/b 下降）', () => {
+    const lo = directSunRgb(10, 4200, 0.1, 1.3, 55, 220, 0);
+    const hi = directSunRgb(10, 4200, 0.1, 1.3, 55, 550, 0);
+    const rb = (c: { rgb: { r: number; b: number } }) => c.rgb.r / Math.max(c.rgb.b, 1e-9);
+    expect(rb(hi)).toBeLessThan(rb(lo));
+  });
+});
+
+describe('审查修复：P0-02 等压面厚度带不得重叠', () => {
+  it('相邻层的高度带必须互不相交', () => {
+    // 复现 bandOf 的划分逻辑（中线分界），断言零重叠
+    const H: Record<LevelKey, number> = {
+      '1000': 110, '925': 780, '850': 1500, '700': 3000, '600': 4200,
+      '500': 5500, '400': 7200, '300': 9200, '250': 10400, '200': 11800,
+    };
+    const HALF: Record<LevelKey, number> = {
+      '1000': 200, '925': 350, '850': 500, '700': 700, '600': 700,
+      '500': 800, '400': 850, '300': 900, '250': 1000, '200': 1100,
+    };
+    for (let i = 0; i < LEVEL_KEYS.length - 1; i++) {
+      const lo = LEVEL_KEYS[i];
+      const hi = LEVEL_KEYS[i + 1];
+      const boundary = (H[lo] + H[hi]) / 2;
+      const loBandHi = Math.min(boundary, H[lo] + HALF[lo]);
+      const hiBandLo = Math.max(boundary, H[hi] - HALF[hi]);
+      expect(loBandHi, `${lo} 与 ${hi} 仍重叠`).toBeLessThanOrEqual(hiBandLo);
+    }
+  });
+});
+
+describe('审查修复：P1-03/P1-04 能见度与边界层', () => {
+  it('重霾（AOD 1.5）且能见度缺测时仍判 haze，不得报"光路通畅"', () => {
+    // AOD 1.5 反演约 2.6km 能见度（< 3000m 阈值）。
+    // 上一版用硬编码 0.22 → 17.6km → 判成"能见度良好"。
+    const b = buildScenario(scenario({ cover: {}, aod: 1.5, humidity: 85, visibilityM: 0 }));
+    const p = predict(b);
+    expect(p.veto.active).toBe(true);
+  });
+
+  it('高原站点不得因 BLH 与 MSL 混比而跳过霾否决', () => {
+    // 地面 3650m、BLH 900m(AGL)、能见度 2km：观测者 AGL=0，在边界层内
+    const b = buildScenario(
+      scenario({ cover: {}, aod: 0.6, humidity: 85, visibilityM: 2000, terrain: [3650, 3650, 3650, 3650, 3650, 3650] }),
+    );
+    const p = predictSunset({
+      point: { lat: 29.65, lon: 91.14 }, mode: 'sunset', observerHeightM: 0,
+      bundle: b, primaryModel: 'ecmwf', timezoneOffsetSeconds: 28800, timezone: 'Asia/Shanghai',
+      locationLabel: '拉萨', eventMs: EVENT,
+      daily: { sunriseMs: null, sunsetMs: EVENT }, compareModels: ['ecmwf'],
+    });
+    // 上一版 observerMsl(3650) > BLH(900)+150 恒成立 → aboveBoundaryLayer
+    // 恒为 true → hazeLock 永不触发
+    expect(p.veto.kind).toBe('haze');
+  });
+});
+
+describe('审查修复：P1-05 PM/dust 缺测不得判水晶天', () => {
+  it('particulateMeasured=false 时 crystal 必须为 false', () => {
+    const measured = evaluateSpectral(0.16, 8, 5, 45, 30, true, undefined, 300, false, true);
+    const missing = evaluateSpectral(0.16, 20, 10, 45, 30, true, undefined, 300, false, false);
+    expect(measured.crystal).toBe(true);
+    expect(missing.crystal).toBe(false);
   });
 });

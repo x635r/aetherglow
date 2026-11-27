@@ -51,21 +51,39 @@ export function DiagnosticsStudio({
         />
       </div>
 
-      {/* 分段控件 */}
+      {/* 分段控件 —— 完整的 ARIA tabs 模式（第七轮 P2 a11y）。
+          上一版只有 role="tablist"/role="tab"/aria-selected，
+          缺 aria-controls + 方向键导航，键盘用户只能逐个 Tab 过去。 */}
       <div
         role="tablist"
         aria-label="诊断视图"
         className="mt-3 flex w-full gap-1 rounded-xl border border-white/[0.07] bg-black/25 p-1"
       >
-        {TABS.map((t) => {
+        {TABS.map((t, i) => {
           const active = tab === t.key;
           return (
             <button
               key={t.key}
+              id={`diag-tab-${t.key}`}
               type="button"
               role="tab"
               aria-selected={active}
+              aria-controls={`diag-panel-${t.key}`}
+              tabIndex={active ? 0 : -1}
               onClick={() => setTab(t.key)}
+              onKeyDown={(e) => {
+                // WAI-ARIA tabs 模式：←/→ 循环切换，Home/End 跳到两端
+                let next: number | null = null;
+                if (e.key === 'ArrowRight') next = (i + 1) % TABS.length;
+                else if (e.key === 'ArrowLeft') next = (i - 1 + TABS.length) % TABS.length;
+                else if (e.key === 'Home') next = 0;
+                else if (e.key === 'End') next = TABS.length - 1;
+                if (next === null) return;
+                e.preventDefault();
+                setTab(TABS[next].key);
+                // 焦点跟随选中项
+                document.getElementById(`diag-tab-${TABS[next].key}`)?.focus();
+              }}
               className={`flex-1 rounded-lg px-2 py-1.5 text-[12px] font-medium transition-colors ${
                 active
                   ? 'bg-white/[0.10] text-white/95 shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
@@ -78,7 +96,12 @@ export function DiagnosticsStudio({
         })}
       </div>
 
-      <div className="mt-2.5">
+      <div
+        className="mt-2.5"
+        role="tabpanel"
+        id={`diag-panel-${tab}`}
+        aria-labelledby={`diag-tab-${tab}`}
+      >
         {tab === 'spectrum' && <SpectrumPane p={p} />}
         {tab === 'factors' && <FactorsPane p={p} />}
         {tab === 'models' && (
@@ -168,7 +191,7 @@ function SpectralCurve({ p }: { p: SunsetPredictionOutput }) {
         <path d={`${path} L ${xOf(780)} ${H - pad} L ${xOf(380)} ${H - pad} Z`} fill="url(#spec-fill)" />
         <path d={path} fill="none" stroke="url(#spec-stroke)" strokeWidth="1.6" strokeLinejoin="round" />
       </svg>
-      <div className="num mt-0.5 flex justify-between text-[11px] text-slate-600">
+      <div className="num mt-0.5 flex justify-between text-[11px] text-slate-500">
         <span>380</span>
         <span>550</span>
         <span>780</span>

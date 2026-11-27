@@ -359,9 +359,11 @@ export function pathLengthInBand(
  * 这是工程近似，但与 ACSAF「取逐层最大、跳过最近两段」同源：
  * 承认次网格结构，不用理想化平板算出荒谬值。
  */
+/** @deprecated 旧「面积平均 τ」口径，已被 cloudLayerDirectTransmittance 取代。仅保留给单测锁定行为；新代码不要用。 */
 export const AIRMASS_CAP = 8;
 
 /** 覆盖率相关的气团上限（旧经验式，保留向后兼容） */
+/** @deprecated 见 AIRMASS_CAP。 */
 export function airmassCapForCover(cover01: number): number {
   const c = clamp(cover01, 0, 1);
   return 1 + (AIRMASS_CAP - 1) * Math.pow(c, 1.5);
@@ -588,6 +590,7 @@ export function combinedCloudCover(
  */
 export const AIRMASS_ONSET_KM = 25;
 
+/** @deprecated 旧口径，主引擎已改用 cloudLayerDirectTransmittance / cloudLayerTau。 */
 export function slabAirmass(thicknessKm: number, pathKm: number, cap = AIRMASS_CAP): number {
   if (thicknessKm <= 0 || pathKm <= 0) return 1;
   // 几何气团因子：路径短于厚度时按垂直处理（1），长则按比值放大并受 cap 约束
@@ -725,6 +728,7 @@ export function levelFullOpticalDepth(levelKey: string): number {
  * e 折消光系数 κ (per km)：使"整层满云 + 穿过整层厚度"恰好得到 τ_full。
  * @param thicknessKm 该层等效厚度
  */
+/** @deprecated 见 levelVerticalTau。 */
 export function levelExtinctionKappa(levelKey: string, thicknessKm: number): number {
   return levelFullOpticalDepth(levelKey) / Math.max(thicknessKm, 0.05);
 }
@@ -736,6 +740,7 @@ export function levelExtinctionKappa(levelKey: string, thicknessKm: number): num
  * 再由 `slabAirmass` 乘上掠射因子。上一版直接累加几何路径长度，
  * 在黄昏掠射角下会得到 τ>100 的荒谬值，把整片天空判成漆黑。
  */
+/** @deprecated 旧口径（面积平均 τ）。主引擎用 perLevelTau。 */
 export function levelVerticalTau(levelKey: string, cover01: number): number {
   return levelFullOpticalDepth(levelKey) * clamp(cover01, 0, 1);
 }
@@ -808,25 +813,68 @@ export const OZONE_LAYER_HALF_KM = 5;
 /**
  * 平流层臭氧球壳的**几何斜程放大因子**（相对垂直穿越）。
  *
- * 为什么不能用 Rayleigh 的气柱因子（P1 修复的关键）：
+ * 为什么不能用 Rayleigh 的气柱因子：
  * Rayleigh 消光的质量重心在 ~8km 标高柱内，掠射时几何放大可达 38；
- * 而臭氧 90% 集中在 20–25km 的薄壳里。掠射光线即使切点贴地，
- * 穿过这层壳的斜程也只被放大约 √(1/(1−sin²θ)) 的量级，上限约 14。
+ * 而臭氧 90% 集中在 20–25km 的薄壳里，斜程放大只有同一量级的
+ * √(R/(2H_shell)) 而非 √(R/(2·8km))。
  *
- * 上一版把臭氧乘上了 `rayleigh`（38→280），在太阳低于 −1.5° 时
- * 把臭氧吸收高估 3–20 倍 —— 表现为深暮光过紫、蓝色通道被吃得过狠。
+ * ── 上一版方向反了（第七轮审查 P0-01）──
  *
- * @param tangentHeightM 光束切点高度（MSL）
- * @returns 斜程放大倍数，钳在 [1, 14]
+ * 上一版的签名是 `ozoneShellAirmass(tangentHeightM)`，实测发现两个致命问题：
+ *
+ * ① 它把「切点高度」当成了决定量，但调用点传的是
+ *    `beamTangentHeightM(cloudMslM, α)`，而该函数在 α ≥ 0 时
+ *    **直接返回云高本身**（不随 α 变化）。于是 α 从 +60° 到 0° 全程
+ *    tangent 恒等于 4200m → 气团恒为 13.42，白天被恒定压掉 35% 红光。
+ * ② α < 0 时 tangent 随太阳下沉而下降 → 气团从 13.42 降到 12.06，
+ *    即「太阳越低、臭氧吸收越少」—— 与整个暮光设计前提**完全相反**。
+ *
+ * ── 正确做法：按球壳弦长积分 ──
+ *
+ * 光线在球对称大气里有一个不变量 `r·cos(elev)`（碰撞参数 b）。
+ * 穿过半径为 r 的球面的弦长（单侧）是 √(r² − b²)。
+ * 于是穿过球壳 [z1, z2] 的**往返**斜程相对垂直厚度的比值为
+ *
+ *     X = 2·(√((R+z2)² − b²) − √((R+z1)² − b²)) / (z2 − z1)
+ *
+ * 其中 b = (R + h_cloud)·cos(α)。这个式子自动给出正确的极限：
+ *   · α = 90°（正午）→ b = 0 → X = 2·(27−17)/10 = 2（上下一半各一次，
+ *     但太阳光是单向的，实际只穿一次 → 见下方 totalPath 说明）
+ *   · α → 0（地平线）→ b → R + h_cloud，壳层被极长地掠过 → X 迅速增大
+ *
+ * **单向 vs 往返**：太阳光从外向内穿过壳层一次，所以取**单侧**弦长差，
+ * 而不是乘 2。正午正确值应为 1.0（垂直穿过整个壳层），
+ * 而不是 2.0。这里用 `√((R+z2)²−b²) − √((R+z1)²−b²)` 的绝对值，
+ * 除以壳层**垂直厚度**（z2−z1），归一化到「垂直穿越 = 1」。
+ *
+ * @param cloudMslM 目标云层海拔 (m)
+ * @param alphaDeg  太阳高度角 (°)
+ * @returns 斜程放大倍数，钳在 [1, 60]
  */
-export function ozoneShellAirmass(tangentHeightM: number): number {
-  const hTkm = Math.max(tangentHeightM, 0) / 1000;
-  // 切点已在壳层之上：垂直光路（1×）
-  if (hTkm >= OZONE_LAYER_CENTER_KM) return 1;
-  // 球壳几何：sinθ = (R + h_t) / (R + z_O3)
-  const sinZenith = (EARTH_RADIUS_KM + Math.min(hTkm, OZONE_LAYER_CENTER_KM)) /
-    (EARTH_RADIUS_KM + OZONE_LAYER_CENTER_KM);
-  return clamp(1 / Math.sqrt(Math.max(1 - sinZenith * sinZenith, 0.005)), 1, 14);
+export function ozoneShellAirmass(cloudMslM: number, alphaDeg: number): number {
+  const z1 = OZONE_LAYER_CENTER_KM - OZONE_LAYER_HALF_KM; // 17 km
+  const z2 = OZONE_LAYER_CENTER_KM + OZONE_LAYER_HALF_KM; // 27 km
+  const shellThicknessKm = z2 - z1; // 10 km
+  const r0 = EARTH_RADIUS_KM + Math.max(cloudMslM, 0) / 1000;
+
+  // 光线碰撞参数。α ≥ 0 时是真正的几何（仰角决定不变量）；
+  // α < 0 时光线已被地球本体遮挡，但云层仍在（更高处的）阳光里 ——
+  // 此时用切点高度定义 b，保证「太阳越低 → 路径越长」的单调性。
+  const tangentM = beamTangentHeightM(cloudMslM, alphaDeg);
+  const rTangent = EARTH_RADIUS_KM + Math.max(tangentM, 0) / 1000;
+  // 仰角余弦：elev ≥ 0 用 cos(α)；elev < 0 时改成切点几何
+  const b = alphaDeg >= 0 ? r0 * Math.cos(toRad(clamp(alphaDeg, 0, 90))) : rTangent;
+
+  /** 碰撞参数为 b 的光线在半径 r 处的单侧弦长 */
+  const chordKm = (rKm: number): number => {
+    const d = rKm * rKm - b * b;
+    return d > 0 ? Math.sqrt(d) : 0;
+  };
+
+  const pathKm = Math.abs(chordKm(EARTH_RADIUS_KM + z2) - chordKm(EARTH_RADIUS_KM + z1));
+  // 光线完全在壳层之下（α 很负、云极低）时 pathKm→0；此时仍有一次
+  // 垂直穿越，取下限 1 由 clamp 保证。
+  return clamp(pathKm / shellThicknessKm, 1, 60);
 }
 
 /**
@@ -850,9 +898,10 @@ export function directSunRgb(
   const { rayleigh, aerosol, rangeKm } = directBeamAirmass(cloudMslM, alphaDeg, 900, groundElevationM);
   const hygro = 1 + Math.pow(clamp((rh - 55) / 45, 0, 1), 2) * 1.15;
   const tauO3Vert = tauO3FromColumn(ozoneColumnDu);
-  // 臭氧走**自己的**球壳几何，不跟 Rayleigh 共用气柱（P1 修复）。
-  const tangentM = beamTangentHeightM(cloudMslM, alphaDeg);
-  const o3Airmass = ozoneShellAirmass(tangentM);
+  // 臭氧走**自己的**球壳弦长几何，不跟 Rayleigh 共用气柱。
+  // 必须传 (云高, 太阳高度角) —— 上一版只传切点高度，而切点高度在
+  // α ≥ 0 时恒等于云高，导致气团不随太阳角变化（第七轮 P0-01）。
+  const o3Airmass = ozoneShellAirmass(cloudMslM, alphaDeg);
 
   const rgb: RgbColor = { r: 0, g: 0, b: 0 };
   for (const ch of ['r', 'g', 'b'] as const) {

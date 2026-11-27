@@ -77,6 +77,17 @@ export function evaluateSpectral(
   ozoneColumnDu = 300,
   /** 该臭氧值是否为实测 */
   ozoneMeasured = false,
+  /**
+   * PM2.5 / dust 是否为本模型**真实观测**（第七轮 P1-05）。
+   *
+   * 上一版这两个字段缺测时被填成 0，而 0 恰好满足 crystal 判据的
+   * `DU < 40 && PM < 25` —— 于是"空气质量接口只返回 AOD"的场景被判成
+   * 「水晶天 · 饱和度 ×1.25」，而真实 PM2.5 可能 120。
+   *
+   * 缺测时不允许进入 crystal（最多 clean），因为 crystal 是对
+   * **空气洁净度**的断言，而洁净度的两个直接证据都不存在时不能断言。
+   */
+  particulateMeasured = true,
 ): SpectralReport {
   // AOD = 0 是**合法测量值**（极地/高空洁净大气），不是缺测。
   // 缺测只能由 `aerosolAvailable=false` 表达，不能用数值大小推断。
@@ -152,7 +163,10 @@ export function evaluateSpectral(
 
   // ── 洁净加成（水晶天）───────────────────────────────────────────
   // **必须先确认气溶胶数据真实存在**，否则「缺数据」会被当成「最洁净」。
-  const crystalEligible = hasAerosol && A < 0.18 && VIS > 20 && DU < 40 && PM < 25;
+  // PM / dust 也必须真实（第七轮 P1-05）：crystal 是对空气洁净度的断言，
+  // 两个直接证据（颗粒物浓度与沙尘）都缺测时不能断言，最多给 clean。
+  const crystalEligible =
+    hasAerosol && particulateMeasured && A < 0.18 && VIS > 20 && DU < 40 && PM < 25;
   const cleanEligible = hasAerosol && !crystalEligible && A < 0.28 && VIS > 15;
 
   const smooth01 = (x: number): number => {

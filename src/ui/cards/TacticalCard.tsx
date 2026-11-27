@@ -1,5 +1,4 @@
 import { useMemo } from 'react';
-import { LEVEL_BY_KEY } from '../../engine/constants';
 import type { SunsetPredictionOutput } from '../../engine/types';
 import { localClock } from '../../engine/SunsetPhysicsEngine';
 import { useStore } from '../../state/store';

@@ -296,10 +296,10 @@ function Footer() {
   return (
     <footer className="mt-8 flex flex-col items-center gap-1.5 text-center">
       <div className="divider w-full max-w-3xl" />
-      <p className="text-[11px] text-slate-600">
+      <p className="text-[11px] text-slate-500">
         数据：Open-Meteo（ECMWF IFS / NOAA GFS / DWD ICON）· CAMS 气溶胶 · Copernicus DEM 高程
       </p>
-      <p className="text-[11px] text-slate-700">
+      <p className="text-[11px] text-slate-400">
         AetherGlow 穹霞 · 免 Key 物理预测引擎 · 结果仅供摄影决策参考，不构成气象预报
       </p>
     </footer>

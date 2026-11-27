@@ -160,7 +160,7 @@ Path 2 使用有实际贡献云块的代表高度与距离，并按可见面积�
 - **Canvas**：自研 2D 光路剖面渲染器（`src/render/sectionRenderer.ts`）
 - **状态**：Zustand
 - **数据**：Open-Meteo（ECMWF IFS / NOAA GFS / DWD ICON）+ CAMS 气溶胶 + Copernicus DEM
-- **测试**：Vitest，**298 个用例**（校准 12 · 物理单元 36 · 不变量 48 · 回归 141 · 集合 11 · 验证指标 30 · 审查修复 13 · 数据竞态 4 · 极区 3）
+- **测试**：Vitest，**317 个用例**（校准 12 · 数值基线 golden 13 · 物理单元 36 · 不变量 44 · 回归 141 · 集合 11 · 验证指标 30 · 审查修复 19 · 数据竞态 4 · 极区 3）
 
 ## 目录结构
 
@@ -254,7 +254,7 @@ npx wrangler pages deploy dist --project-name aetherglow
 
 | 请求 | 内容 | 配额成本 |
 |---|---|---|
-| `/v1/forecast` | 6 环 × 3 模型 × 40 变量，一次批量 | 1 次调用 |
+| `/v1/forecast` | 6 环 × 3 模型 × 58 变量，一次批量 | 1 次调用 |
 | `/v1/air-quality` | 6 环的 AOD / PM2.5 / 沙尘 | 1 次调用 |
 | `/v1/elevation` | 6 环的真实 DEM 海拔 | 1 次调用 |
 | `/v1/ensemble` | 3 环 × 6 变量 × **50 个 ECMWF 扰动成员** | **91.8 单位** |
