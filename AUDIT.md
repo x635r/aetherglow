@@ -9,7 +9,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 版本 | `7169761`（第七轮审查修复后） |
+| 代码状态 | `7169761`（第七轮审查修复后）· 本文档提交 `24575c9` |
 | 类型 | 纯前端（无后端、无数据库、无 Key） |
 | 代码量 | 84 个跟踪文件 / 23,377 行 |
 | 测试 | 11 文件 / **323 项**，全通过 |
@@ -63,7 +63,8 @@ npx tsx tools/validate.ts labels.example.csv
 ### 数字对不上时的排查顺序
 
 1. `npm.cmd test` 是否 323 全绿？少一个文件说明 `vitest.config` 或文件没被识别。
-2. `git rev-parse --short HEAD` 是否为 `7169761`？文档里的数字都绑在这个版本。
+2. `git log --oneline | grep 7169761` 是否存在？本项目的**代码状态**指 `7169761`（第七轮修复）；
+   `AUDIT.md` 自身是 doc-only 提交，HEAD 会比它新，这是正常的。
 3. 跑 `scratch/anchor-baseline.ts`，10 个值必须与 `tests/golden.test.ts` 的
    `EXPECTED` 表**一致到 4 位小数**。不一致说明工作区被改动过。
 
@@ -324,4 +325,5 @@ npm.cmd run typecheck && npm.cmd test && npm.cmd run build
 
 ---
 
-*文档版本：与 `7169761` 同步。若代码已前进，请以 `git log` 与实际跑测为准。*
+*本文档描述的是代码状态 `7169761`。文档自身随 commit `24575c9` 加入。
+若代码已前进，请以 `git log` 与实际跑测为准。*
