@@ -4,6 +4,10 @@
 
 免 API Key，纯前端物理计算，可直接部署到 Cloudflare Pages。
 
+> **要审计这份代码？** 请直接读 [AUDIT.md](./AUDIT.md) —— 它给出
+> 五分钟上手步骤、代码地图、**已知局限清单**，以及「哪些看起来像 bug
+> 但实测证明不能改」的记录。本文档是产品介绍，不含审计所需的自批评。
+
 ---
 
 ## 它和别的「火烧云预测」有什么不同
@@ -234,7 +238,7 @@ aetherglow/
 npm install
 npm run dev        # http://127.0.0.1:5199
 npm run build      # 类型检查 + 生产构建
-npm test           # 298 个测试
+npm test           # 323 个测试
 npm run validate   # 用实测标签评估准确率（见下方「验证」）
 ```
 
@@ -342,7 +346,7 @@ Open-Meteo 会**接受很多参数名但恒返回 null**。下表全部经过逐
 
 **标尺层**
 
-- 「世纪大烧」(vividness > 1.5) 在当前数据模型下不可达：180 组网格搜索的实测上限约 **1.10**（`scratch/ceiling-probe.ts` 可复现）。这是样本与数据源的共同边界，不是物理不可达证明。要提高分级辨识度仍需云光学厚度等更精细数据与实测校准
+- 「世纪大烧」(vividness > 1.5) 在当前数据模型下不可达：网格搜索的实测上限约 **1.07**（`scratch/ceiling-probe.ts` 可复现）。第七轮把 purity 从「r/b≥6 饱和」改成连续 logistic 后，上限从 1.2088 回落到 1.0665 —— 旧值里有相当一部分是纯度虚高。这是样本与数据源的共同边界，不是物理不可达证明
 - `dual.burnProbability` 与 `gradeIfBurn` 目前是**未校准**估计（`calibration=0`）
 
 **验证层**
