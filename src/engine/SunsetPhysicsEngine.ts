@@ -521,15 +521,51 @@ export function interpolateHourly(
   };
   const isLocallyValid = (times: number[], targetMs: number): boolean =>
     times.some((t) => Math.abs(t - targetMs) <= 90 * 60000);
+  /**
+   * 标量时序插值。
+   *
+   * **有效性默认值必须是「未知即无效」，不能是「未知即有效」**（第十三轮修复）。
+   *
+   * 上一版 `samples.map((s) => s.scalarValid?.[field] ?? true)` 把
+   * 「没有有效性标记」一律当成有效，而取值侧是 `fn(s)` 里的 `?? 0` ——
+   * 两者合起来就是：**字段不存在 → 有效 0**。
+   *
+   * 生产路径里 `openMeteo` 对每个标量都显式写 `scalarValid`，所以这个坑
+   * 只在旧版 localStorage 缓存上触发：`totalColumnWaterVapour` /
+   * `boundaryLayerM` / `freezingLevelM` 是后来才加的字段，旧缓存里
+   * 既没有键、也没有 `scalarValid` 条目。实测后果：
+   *
+   *   · TCWV 被当成 0 kg/m² → `tcwvFactor` 钳到 0.8 下界（最干端）
+   *   · BLH 被当成 0 → `aboveBoundaryLayer` 恒为 false
+   *     → 高原站点（拉萨 3650m、昆明 1890m）霾/雾否决整条失效
+   *     —— 第七轮 P1-04 修过的 bug 的回归路径
+   *   · FLH 被当成 0 → 云相态判据吃到假零度层
+   *
+   * 修法：`?? true` 改成「有显式标记时用它，没有标记时要求字段确实存在」。
+   * `fn` 里的 `?? 0` 仍然保留 —— 它是给「有标记但值为 undefined」的
+   * 病态缓存兜底的，此时 validity 已经是 false，0 不会进入序列。
+   */
   const pickScalar = (field: HourlyScalarField, fn: (s: HourlySample) => number, fallback = 0): number => {
-    const series = validSamples(samples.map(fn), samples.map((s) => s.scalarValid?.[field] ?? true));
+    const validity = samples.map((s) => {
+      const explicit = s.scalarValid?.[field];
+      if (explicit !== undefined) return explicit;
+      // 无标记：只认真实存在的数值。0 是合法观测，所以不用 `> 0` 判据。
+      const raw = s[field];
+      return typeof raw === 'number' && Number.isFinite(raw);
+    });
+    const series = validSamples(samples.map(fn), validity);
     scalarValid[field] = isLocallyValid(series.times, timeMs);
     return scalarValid[field] ? samplePiecewise(series.times, series.values, timeMs) : fallback;
   };
   const midWindSpeed = pickScalar('windSpeed500', (s) => s.windSpeed500 ?? 0);
   const windSeries = validSamples(
     samples.map((s) => s.windDir500 ?? Number.NaN),
-    samples.map((s) => s.scalarValid?.windDir500 ?? true),
+    samples.map((s) => {
+      const explicit = s.scalarValid?.windDir500;
+      if (explicit !== undefined) return explicit;
+      const raw = s.windDir500;
+      return typeof raw === 'number' && Number.isFinite(raw);
+    }),
   );
   scalarValid.windDir500 = isLocallyValid(windSeries.times, timeMs);
   const midWindDir = scalarValid.windDir500
@@ -688,12 +724,46 @@ export function parseVerticalCloudProfile(
       : LEVEL_BY_KEY[k].nominalM;
   }
 
+  /**
+   * 近场加权标量。
+   *
+   * **缺值判据必须三态**（第十三轮修复）：
+   *   · `scalarValid[field] === true`  → 真实观测，参与加权
+   *   · `scalarValid[field] === false` → 明确缺测，跳过
+   *   · `scalarValid[field] === undefined` → **字段本身是否存在**决定
+   *
+   * 上一版只判 `=== false`，然后 `sample[field] ?? 0` —— 于是
+   * 「字段不存在」被当成「有效值 0」。这在新缓存里无碍（`openMeteo` 对每个
+   * 标量都显式写了 `scalarValid`），但旧版 localStorage 缓存里相反：
+   * `totalColumnWaterVapour` / `boundaryLayerM` / `freezingLevelM` 这几个
+   * 后加的字段根本没有键，`scalarValid` 也是空的。
+   *
+   * 实测后果（旧缓存 + 主源缺这三个字段、对照源有值）：
+   *   · `totalColumnWaterVapour` 被当作 0 kg/m² → `tcwvFactor` 钳到 0.8 下界（最干端）
+   *   · `boundaryLayerM` 被当作 0 → `aboveBoundaryLayer` 恒为 false
+   *     → 高原站点（拉萨 3650m、昆明 1890m）的霾/雾否决整条失效
+   *     —— 这正是第七轮 P1-04 修过的那个 bug 的回归路径
+   *   · `freezingLevelM` 被当作 0 → 云相态判据吃到假零度层
+   *   · 且 `scalarSources` 误标成 `ecmwf`（本该是借值的 `gfs`），
+   *     使置信度按"主源自有数据"计入，虚高完整度
+   *
+   * `visibilityM` 当时侥幸没中招，是因为 `borrowScalar` 之外还有
+   * `visibilityM > 0` 的显式判据在兜底；其余三个没有。
+   */
   const weightedScalar = (field: HourlyScalarField): { value: number; valid: boolean } => {
     let sum = 0;
     let weight = 0;
     for (let i = 0; i < near.length; i++) {
-      if (near[i].sample.scalarValid?.[field] === false) continue;
-      const value = near[i].sample[field] ?? 0;
+      const sample = near[i].sample;
+      const explicit = sample.scalarValid?.[field];
+      if (explicit === false) continue;
+      if (explicit === undefined) {
+        // 没有有效性标记时，只接受**真实存在的数值**。
+        // `0` 是合法观测（如 BLH=0 的地面逆温），所以判据是
+        // "typeof === number 且有限"，不是 "> 0"。
+        if (typeof sample[field] !== 'number' || !Number.isFinite(sample[field])) continue;
+      }
+      const value = sample[field] ?? 0;
       if (!Number.isFinite(value)) continue;
       sum += value * weights[i];
       weight += weights[i];

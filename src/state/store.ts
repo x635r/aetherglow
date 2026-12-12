@@ -228,8 +228,19 @@ export const useStore = create<Store>((set, get) => ({
     }, 180) as unknown as number;
   },
 
+  /**
+   * 滑块钳制必须用**当前界面展示的那条时间轴**。
+   *
+   * 上一版取 `s.prediction?.mode ?? s.query.mode`：切模式后 `load()` 是异步的，
+   * 在数据回来之前 `prediction` 仍是旧模式，于是滑块被按**旧窗口**钳制 ——
+   * 用户刚切到朝霞、拖到 −40，会被拉回 −20；切回晚霞拖到 +40 会被压到 +20。
+   *
+   * 判据：只有当 `prediction` 确实对应现在的 `query.mode` 时才用它
+   * （即"屏幕上画的就是这条轴"），否则按 `query.mode` 算目标窗口。
+   */
   setScrub: (min) => set((s) => {
-    const { startMin, endMin } = timelineBounds(s.prediction?.mode ?? s.query.mode);
+    const shownMode = s.prediction && s.prediction.mode === s.query.mode ? s.prediction.mode : s.query.mode;
+    const { startMin, endMin } = timelineBounds(shownMode);
     return { scrubMin: Math.max(startMin, Math.min(endMin, Math.round(min))) };
   }),
   setFocusLevel: (k) => set({ focusLevel: k }),
