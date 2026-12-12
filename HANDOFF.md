@@ -4,57 +4,64 @@
 
 ## 当前进度
 
-第九轮已完成：物理/数据/UI 全栈深度修复 + 「博物学暮光图鉴」前端重写。
-审查基线为打包快照 `aetherglow-archival-atlas-20261211.zip`（97 文件，无 .git）。
+第十二轮已完成：**独立复审计**（未使用任何子代理），修 2 个 P1 + 3 个 P2，
+撤回 3 条此前误报。基线 `0ed2229` → 提交 `0a7750f`。
+详见 `docs/AUDIT-2026-12-12-round2.md`。
 
-第十轮（本次）并入「30 幅状态图版」前端更新：Hero 主视觉改为按预测结果动态选图
-（`src/ui/shared/twilightPlates.ts`，30 个 id 分 5 类：8 否决态 / 2 极地 /
-7 特殊现象 / 5 晴空微烧 / 8 中烧到大烧），并给 `/illustrations/*` 加 24h 缓存头。
+本轮修的五条：
+- **P1 `meanHue` 暗帧污染**：`colorChroma` 三通道 underflow 时返回 hue=0
+  （语义是"无信息"），旧实现按 vividness 加权平均 → 实测这些帧占权重
+  16.9%–53.6%（「全天无云」53.6%）。改用 `weightedCircularHue`：
+  跳过不可测帧、按饱和度加权、圆弧均值（算术均值跨 0° 会跑到色环对侧）。
+- **P1 `skyTheme` 标签语义**：`>32° → 紫粉烈焰` 名不符实（HSV 32–60°
+  是黄橙）。实测 85781 组网格 hue 上限 211°，紫（270–330°）出现 0 次 ——
+  物理可证（复合色是两个单调消光谱之积，550nm 夹在 610/465 之间）。
+  改为按实际可达区间分档，蓝端单列「群青蓝调」。
+- **P2 `selectTwilightPlate` 崩**：缺 `veto`/`tactical`/`rings` 任一即抛
+  TypeError → `AppErrorBoundary` 白屏。改为统一存在性判定。
+- **P2 大烧误配「二烧紫霞」**：第 7 步无条件复用该图版，而它 alt 明写
+  「太阳位于地平线下方时」。加 `sunAltitudeDeg < 0` 守卫。
+- **P2 6a 死门槛**：`afterglowProbability >= 0.58` 永不成立（实测上限
+  0.433），改 0.45 与 UI 侧判据对齐；测试原用 0.72 这个不可达值当输入。
 
-此外完成两项独立复审计修复：
-- **P1 云相态方向反转**：`cloudPhaseTauFactor` 的 `targetReffUm = 10 + iceFrac*12`
-  写死 10µm 起点，而 400/300/250/200hPa 的 `LEVEL_MICROPHYSICS.reffUm` 已是
-  22–30µm（本来就是冰晶值）→ 比值 >1 → 卷云 τ 被放大 1.22–1.5 倍，
-  与函数自身契约（`<1 = 偏冰云更透明`）和「冰云是画布、水云是灰幕」相反。
-  改为以 `baseReffUm` 为起点向 22µm 过渡，任意层 factor 恒 ≤1。
-- **P2 τ 溢出**：`cloudLayerDirectTransmittance` 的 `c >= 1` 分支缺 `1e-12` 下限，
-  `β·D` 大时 exp 下溢成 0 → `cloudLayerTau` = Infinity。实测 cover 0.999→1.000
-  时 opticalDepth 从 27.63 跳到 Infinity。已与另两支统一 clamp。
-
-`VIVIDNESS_SCALE` 保持 **1.32**，未调标尺。
+`VIVIDNESS_SCALE` 保持 **1.32**，未调标尺；10 项 golden 基线**全部未变**。
 
 ## 已验证通过
 
 | 命令 / 检查 | 结果 |
 | --- | --- |
 | `npm run typecheck` | 通过（0 错误） |
-| `npm test` | 15 文件 / **376** 项全通过 |
-| `npm run build` | 成功；vendor-react 141.78 / vendor-chart 153.00 / index 210.00 kB（gzip 45.42 / 53.75 / 73.47），CSS 44.08 / gzip 9.68 |
+| `npm test` | **16 文件 / 406 项全通过**（原 376 + 新增 30） |
+| `npm run build` | 成功；index 232.39 kB（gzip 78.20）/ vendor-react 142.90 / vendor-chart 153.01；CSS 44.06（gzip 9.67） |
 | `npm run audit:svg` | 10 个固定宽度 SVG 节点，0 个低于 11px |
-| 30 幅状态图版 | 30 个 webp 与声明一一对应（3.25 MB），bundle 含全部 30 路径；golden 10 场景 + 日出 4 场景命中 13 个 id |
-| 独立数值探针 | beamAirmass 跨 α=0 连续、臭氧全区间单调、subColAirmass 50m 无断崖、cloudLitFactor 正仰角恒 1、sunrise/sunset 时间轴完美镜像（`sunset(-20)=2.94 == sunrise(+20)=2.94`） |
-| 退化输入 | 7 种残缺 bundle（空 rings / 全 NaN / 全 null / 无气溶胶 / 无地形）均返回有限值 |
-| 跨日正确性 | 上海/波特兰/奥克兰/纽约/雷克雅未克 10 个事件全部落在本地目标日期 |
-| 极圈边界 | 北极点/南极/朗伊尔城/特罗姆瑟/中山站冬至均正确判为无事件 |
+| 30 幅状态图版 | 30 个 webp 与声明一一对应；**定向探针验证 30/30 全部可达**（上一轮报的 17/30 是网格覆盖不足的低估） |
+| 误报撤回 | `cloudLevelBands` 595m 空隙＝层间晴空，非缺陷；`meanHue`「紫粉不可达」实为标签语义错；`god-rays` 与 6c 不互斥但不矛盾 |
+| 退化输入 | `selectTwilightPlate` 在缺 8 个字段 + veto.kind 越界 + vividness=NaN 下均不抛异常 |
+| NaN/Inf | 320 组 AOD×PM×dust×RH 组合，0 组产生 NaN/Inf |
+| 日出/日落镜像 | 同构型 vividness 差 0.00e+0，峰值帧太阳高度完全一致 |
+| pigments 单一性 | `sectionRenderer` 复制表与 `cloudRoleColors.ts` 6 个色值全一致 |
+| UI 色调名 | 全量 grep，无任何硬编码的旧标签 |
 
 ## 阻塞问题
 
 - 仍无真实观测标签；`dual.calibration` 仍为 0，golden 只防漂移不证明准确率。
-- **golden 夹具 `levelTempC` 全为空**（780/780 样本）→ 云相态逻辑在 golden 中 0% 覆盖，
-  这是上述相态 bug 能长期存活的原因。仅有定向单测覆盖，端到端仍无带温度的基线。
+- **golden 夹具 `levelTempC` 全为空**（780/780 样本）→ 云相态逻辑在 golden 中
+  0% 覆盖。补温度剖面会重算全部 10 个基线，需单独提交。
 - 未执行 `npm run validate`（需外网 + 真实标签）。
 - 分段云场消光、漫射覆盖率、空间一致积分、COT 重叠与多重散射未做算法消融。
 
 ## 下一步
 
 1. 给 golden 夹具补温度剖面，让相态逻辑进入端到端基线（会整体重算基线，需单独提交）。
-2. 修正 `AUDIT.md` / `README` 中过期的行数与构建数字；`AUDIT-2026-12-05.md` 已被
-   `AUDIT-2026-12-11.md` 取代。
-3. 补 `CloudRoleColors` 在 `sectionRenderer.ts` 里的单一数据源（当前是数值一致的复制）。
-4. 建立真实标签集，用 rolling-origin 评估；再考虑二流/DISORT。
+2. `Path 2` 的 `o3Airmass = 0.1 × rayAirmass` 缺物理推导（Path 1 用 20–25km
+   球壳弦长积分）。改它会动所有含臭氧的基线，需单独评估。
+3. 把 `sectionRenderer.ts` 的复制颜料值改成 import `cloudRoleColors.ts` 单源。
+4. 修正 `AUDIT.md` / `AUDIT-2026-12-05.md` 中过期的行数与构建数字。
+5. 建立真实标签集，用 rolling-origin 评估；再考虑二流/DISORT。
 
 ## 上次会话
 
 - 日期：2026-12-12
 - Harness：ZCode
-- 备注：修复均在解包副本 `D:/dev/scratch/ag-atlas-audit/` 上进行；本地 dev 端口见 `vite.config.ts`（5199）。
+- 备注：本轮按要求**未召唤子代理**，全部结论来自本机独立探针
+  （`D:/dev/scratch/agprobe/probe1.ts` … `probe31.ts`）。dev 端口 5199。
