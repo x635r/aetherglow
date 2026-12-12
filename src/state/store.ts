@@ -9,7 +9,7 @@ import { loadForecastBundle, resolveEvent, QuotaExhaustedError, type ResolvedEve
 import { fetchEnsembleProbability, type EnsembleProbability } from '../data/ensemble';
 import { fetchOzoneColumn } from '../data/ozone';
 import { sunPosition } from '../engine/astro';
-import { LEVEL_BY_KEY } from '../engine/constants';
+import { LEVEL_BY_KEY, timelineBounds } from '../engine/constants';
 import type { LevelKey } from '../engine/constants';
 
 export type DataStatus = 'idle' | 'loading' | 'ready' | 'error';
@@ -228,7 +228,10 @@ export const useStore = create<Store>((set, get) => ({
     }, 180) as unknown as number;
   },
 
-  setScrub: (min) => set({ scrubMin: Math.max(-20, Math.min(40, Math.round(min))) }),
+  setScrub: (min) => set((s) => {
+    const { startMin, endMin } = timelineBounds(s.prediction?.mode ?? s.query.mode);
+    return { scrubMin: Math.max(startMin, Math.min(endMin, Math.round(min))) };
+  }),
   setFocusLevel: (k) => set({ focusLevel: k }),
   resetObserverHeight: () => {
     clearHeightDebounce();
@@ -374,7 +377,7 @@ export const useStore = create<Store>((set, get) => ({
       get().recompute();
 
       // ── 臭氧总柱量（仅在 load() 成功后携带 ac.signal 触发一次）──
-      if (force || get().ozoneDu == null) {
+      if (resolved.exists && (force || get().ozoneDu == null)) {
         void fetchOzoneColumn(query.point, resolved.eventMs, ac.signal, force)
           .then((o3) => {
             if (mySeq !== loadSeq || !o3) return;
@@ -387,7 +390,7 @@ export const useStore = create<Store>((set, get) => ({
       }
 
       // ── 集合概率（仅在 load() 成功后携带 ac.signal 触发一次）──
-      if (query.mode === 'sunset' || query.mode === 'sunrise') {
+      if (resolved.exists) {
         void fetchEnsembleProbability(
           {
             point: query.point,

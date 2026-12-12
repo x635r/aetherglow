@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearCache, loadForecastBundle } from '../src/data/openMeteo';
+import { parseVerticalCloudProfile } from '../src/engine/SunsetPhysicsEngine';
 import type { ModelId } from '../src/engine/types';
 
 class MemoryStorage {
@@ -20,6 +21,7 @@ function forecastResponse(models: ModelId[]) {
   return Array.from({ length: 6 }, (_, ring) => {
     const hourly: Record<string, unknown> = { time: ['2026-11-03T17:00'] };
     for (const model of models) {
+      if (model === 'gfs') hourly.visibility_gfs_seamless = [23000];
       hourly[`cloud_cover_600hPa_${apiName[model]}`] = [0];
       hourly[`geopotential_height_600hPa_${apiName[model]}`] = [4200 + ring];
     }
@@ -78,6 +80,10 @@ describe('模型子集缓存', () => {
     expect(second.bundle.models.gfs.rings).toHaveLength(6);
     expect(second.bundle.models.gfs.rings[0].samples).toHaveLength(1);
     expect(second.bundle.models.gfs.rings[0].samples[0].cloudValid?.['600']).toBe(true);
+    const profile = parseVerticalCloudProfile(second.bundle, 'ecmwf', Date.UTC(2026, 10, 3, 9));
+    expect(profile.local.visibilityM).toBeCloseTo(23000);
+    expect(profile.local.scalarSources.visibilityM).toBe('gfs');
+    expect(second.bundle.models.ecmwf.rings[0].samples[0].scalarValid?.visibilityM).toBe(false);
     expect(second.bundle.models.gfs.aerosol[0].samples).toHaveLength(1);
   });
 });

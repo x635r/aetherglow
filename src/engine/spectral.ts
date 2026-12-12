@@ -224,7 +224,7 @@ export function evaluateSpectral(
   if (!hasAerosol) {
     tone = 'unknown';
     toneLabel = '气溶胶缺测';
-    detail = `未取到 CAMS 气溶胶数据，饱和度按中性处理（不加成、不惩罚）。能见度 ${VIS.toFixed(
+    detail = `CAMS 气溶胶数据不足，按保守条件估算，未启用水晶天加成。能见度 ${VIS.toFixed(
       0,
     )}km 仅作参考。`;
   } else if (crystalEligible) {

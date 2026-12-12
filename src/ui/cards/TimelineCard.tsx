@@ -237,7 +237,7 @@ export function TimelineCard({ p }: { p: SunsetPredictionOutput }) {
             </p>
           </div>
           <div className="shrink-0 pt-0.5">
-            <InfoTip text="曲线为 31 帧 × 10 层的光路积分结果。起烧/结束阈值取 max(0.12, 峰值的 35%)；二烧窗口按太阳高度角 −1.4° ~ −7.4° 自动选取，无有效峰值时不显示时间窗。" />
+            <InfoTip text="曲线为 31 帧 × 10 层的光路积分结果。只统计主峰所在的连续窗口，起烧/结束阈值取 max(0.12, 峰值的 35%)；晨前霞与二烧指数为高云受光等条件的相对评分，未经概率校准。窗口按太阳高度角 −1.4° ~ −7.4° 自动选取，无有效峰值时不显示时间窗。" />
           </div>
         </div>
       </header>
@@ -269,15 +269,15 @@ export function TimelineCard({ p }: { p: SunsetPredictionOutput }) {
                 active={peakIdx >= 0}
               />
               <PhaseStat
-                label="二烧概率"
+                label={p.mode === 'sunrise' ? '晨前霞指数' : '二烧指数'}
                 sub={
                   afterglowWin
                     ? `${afterglowWin.fromMin >= 0 ? '+' : ''}${afterglowWin.fromMin}′~${afterglowWin.toMin >= 0 ? '+' : ''}${afterglowWin.toMin}′`
                     : 'AFTERGLOW'
                 }
-                value={`${Math.round(p.timeline.afterglowProbability * 100)}%`}
+                value={`${Math.round(p.timeline.afterglowProbability * 100)}/100`}
                 accent="#274472"
-                active={p.timeline.afterglowProbability > 0.45}
+                active={p.timeline.afterglowProbability >= 0.45}
               />
             </div>
 
@@ -315,7 +315,7 @@ export function TimelineCard({ p }: { p: SunsetPredictionOutput }) {
               {afterglowWin && (
                 <span className="num inline-flex items-center gap-1 text-[11.5px] font-medium text-[#274472]">
                   <span className="inline-block h-2 w-2 rounded-[1px] bg-[#274472]/75" aria-hidden="true" />
-                  二烧窗 {afterglowWin.fromMin >= 0 ? '+' : ''}
+                  {p.mode === 'sunrise' ? '晨前霞窗' : '二烧窗'} {afterglowWin.fromMin >= 0 ? '+' : ''}
                   {afterglowWin.fromMin}′~{afterglowWin.toMin >= 0 ? '+' : ''}
                   {afterglowWin.toMin}′
                 </span>

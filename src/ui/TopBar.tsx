@@ -1,12 +1,13 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { QUICK_CITIES, searchPlaces, type Place } from '../data/geocode';
-import { MODEL_META } from '../data/openMeteo';
-import { useStore, todayISO } from '../state/store';
+import { MODEL_META, offsetAt } from '../data/openMeteo';
+import { useStore, todayISOForOffset } from '../state/store';
 import type { ModelId, SunMode } from '../engine/types';
 import { Dot, Segmented } from './primitives';
 
 export function TopBar() {
-  const { query, setQuery, setPoint, toggleModel, load, status, fromCache, lastLoadedAt, tzName, bundle, quotaResetAtMs } = useStore();
+  const { query, setQuery, setPoint, toggleModel, load, status, fromCache, lastLoadedAt, tzName, tzOffsetSeconds, bundle, quotaResetAtMs } = useStore();
+  const todayISO = (days = 0) => todayISOForOffset(offsetAt(Date.now(), tzName, tzOffsetSeconds), days);
   const [searchOpen, setSearchOpen] = useState(false);
   const [q, setQ] = useState('');
   const [results, setResults] = useState<Place[]>([]);
@@ -260,7 +261,7 @@ export function TopBar() {
               type="button"
               onClick={() => setQuery({ dateISO: todayISO() })}
               className="quiet-button"
-              title="回到今天"
+              title="回到观测地的今天"
             >
               今天
             </button>

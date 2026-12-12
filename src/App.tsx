@@ -58,7 +58,22 @@ export default function App() {
         )}
 
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-          {p ? (
+          {p && (!p.eventExists || p.primaryCompleteness === 0) ? (
+            <section role="status" className="atlas-plate col-span-full space-y-3 p-6">
+              <h2 className="text-lg font-semibold">{p.locationLabel} · {p.mode === 'sunrise' ? '朝霞' : '晚霞'}</h2>
+              {!p.eventExists ? (
+                <p>当地当天无{p.mode === 'sunrise' ? '日出' : '日落'}，无法计算常规霞光窗口。请切换日期或地点。</p>
+              ) : (
+                <>
+                  <p>主模型在该时段缺少有效分层云量，无法判断霞光强度。请切换模型或日期。</p>
+                  {p.modelPeaks.map(m => (
+                    <button key={m.model} className="quiet-button mr-2" disabled={status !== 'ready'}
+                      onClick={() => promote(m.model)}>切换至 {m.label}</button>
+                  ))}
+                </>
+              )}
+            </section>
+          ) : p ? (
             <>
               <div className="col-span-full">
                 <HeroScore p={p} />
@@ -324,7 +339,7 @@ function MethodCard() {
       {
         n: '01',
         t: '天文几何',
-        d: 'NOAA 太阳位置算法求日出/日落，沿方位角用球面大圆铺 6 个环（0/30/80/150/280/450km），T0−20min 至 +40min 每 2 分钟采样。',
+        d: 'NOAA 太阳位置算法求日出/日落，沿方位角用球面大圆铺 6 个环（0/30/80/150/280/450km），日落前 20 分钟至后 40 分钟、日出前 40 分钟至后 20 分钟，每 2 分钟采样。',
       },
       {
         n: '02',
@@ -357,7 +372,7 @@ function MethodCard() {
           <div className="atlas-kicker">APPENDIX · RADIATIVE TRANSFER PIPELINE</div>
           <h2 className="bento-title mt-1 text-[17px]">物理管线 · 五步方法论</h2>
           <p className="mt-1 text-[12.5px] leading-snug text-[#46433D]">
-            所有颜色与分数均由三维光路积分导出 —— 不采用「高中低云经验加权」。
+            光路积分估算各层受光与消光，再按云层角色和暮光阶段加权评分。
           </p>
         </div>
         <span className="num shrink-0 rounded-[2px] border border-[#1C1B19]/25 bg-[#EDE7DC] px-2.5 py-1 text-[11.5px] font-medium text-[#1C1B19]">
@@ -380,7 +395,7 @@ function MethodCard() {
             <span className="font-serif text-[13.5px] font-semibold text-[#1C1B19]">紫霞二烧</span>
           </div>
           <p className="mt-2 text-[12px] leading-relaxed text-[#46433D] break-anywhere">
-            9.2km 卷云在太阳 α≈−3° 时仍处半受光（地影线低于云层），叠加高层散射尾 → 紫红余晖。不是特判，是几何必然。
+            太阳低于地平线时，远处高云仍可能受光。指数综合高云贡献和经验时间窗，无法保证出现紫色。
           </p>
         </div>
       </div>

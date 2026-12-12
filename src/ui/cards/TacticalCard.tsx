@@ -1,4 +1,3 @@
-import { useMemo } from 'react';
 import type { SunsetPredictionOutput } from '../../engine/types';
 import { localClock } from '../../engine/SunsetPhysicsEngine';
 import { useStore } from '../../state/store';
@@ -19,48 +18,26 @@ export function TacticalCard({ p }: { p: SunsetPredictionOutput }) {
   const { query, setObserverHeight, resetObserverHeight } = useStore();
   const h = query.observerHeightM;
 
-  // 高原站点（如拉萨 groundMsl=3650m）925/850hPa 均位于地下时返回 null，
-  // 明确区分「无地上低云等压面」与真实低云高度，消除死代码与误报。
   const groundMsl = p.groundElevationM;
-  const lowBase = useMemo<number | null>(() => {
-    const l925 = p.layers.find((l) => l.key === '925')?.altitudeM;
-    if (l925 != null && l925 > groundMsl + 50) return l925;
-    const l850 = p.layers.find((l) => l.key === '850')?.altitudeM;
-    if (l850 != null && l850 > groundMsl + 50) return l850;
-    return null;
-  }, [p.layers, groundMsl]);
-
-  const lowTop = useMemo<number | null>(() => {
-    if (lowBase === null) return null;
-    const l850 = p.layers.find((l) => l.key === '850')?.altitudeM;
-    const top = l850 != null && l850 > groundMsl + 50 ? l850 : lowBase;
-    return Math.max(lowBase, top);
-  }, [p.layers, lowBase, groundMsl]);
-
+  const lowLevels = p.layers.filter(l =>
+    (l.key === '1000' || l.key === '925' || l.key === '850') &&
+    l.altitudeM > groundMsl + 50 && l.cover > 5,
+  ).map(l => l.altitudeM);
+  const hasLowCloud = lowLevels.length > 0;
+  const lowBase = hasLowCloud ? Math.min(...lowLevels) : null;
+  const lowTop = hasLowCloud ? Math.max(...lowLevels) : null;
   const observerMsl = p.observerHeightM;
   const cloudSeaThresholdM = lowTop !== null ? lowTop + 120 : null;
-  const hasLowCloud = useMemo(
-    () =>
-      lowBase !== null &&
-      p.layers.some(
-        (l) =>
-          (l.key === '1000' || l.key === '925' || l.key === '850') &&
-          l.altitudeM > groundMsl + 50 &&
-          l.cover > 5,
-      ),
-    [p.layers, lowBase, groundMsl],
-  );
   const aboveLow = cloudSeaThresholdM === null || observerMsl > cloudSeaThresholdM;
-  const aboveCloudBase = !hasLowCloud || lowBase === null || observerMsl > lowBase;
 
-  const badgeLabel = !hasLowCloud ? '无低云遮挡' : aboveLow ? '低云之上' : '低云之下';
+  const badgeLabel = !hasLowCloud ? '无低云遮挡' : aboveLow ? '低云之上' : '可能受遮挡';
   const badgePositive = !hasLowCloud || aboveLow;
 
   const sunWord = p.mode === 'sunrise' ? '日出' : '日落';
-  const clock = p.eventExists ? localClock(p.timeline.peakMs, p.timezoneOffsetSeconds) : '—';
+  const clock = p.eventExists && p.timeline.durationMin > 0 ? localClock(p.timeline.peakMs, p.timezoneOffsetSeconds) : '—';
   const exposureText = p.eventExists ? gradeExposure(p) : '—';
   const wbSpec = p.eventExists ? whiteBalanceSpec(p) : '—';
-  const isoSpec = p.eventExists ? (p.spectral.aod > 0.5 ? 'ISO 100 · 去雾' : 'ISO 100 · 长曝') : '—';
+  const isoSpec = p.eventExists && p.spectral.available ? (p.spectral.aod > 0.5 ? 'ISO 100 · 去雾' : 'ISO 100 · 长曝') : '—';
   const godRayPct = Math.round(p.tactical.godRayProbability * 100);
 
   return (
@@ -88,7 +65,7 @@ export function TacticalCard({ p }: { p: SunsetPredictionOutput }) {
             </p>
           </div>
           <div className="shrink-0 pt-0.5">
-            <InfoTip text="AGL = Above Ground Level（离地高度）。无人机法规上限通常 120m，本工具支持 0–2000m 用于模拟高山/航拍机位。" />
+            <InfoTip text="AGL = Above Ground Level（离地高度）。本工具支持 0–2000m 用于模拟高山/航拍机位。" />
           </div>
         </div>
       </header>
@@ -103,7 +80,7 @@ export function TacticalCard({ p }: { p: SunsetPredictionOutput }) {
                 建议焦段 · FOCAL
               </span>
               <span className="num text-[12px] font-semibold text-[#B23A1A]">
-                {p.eventExists ? `${p.tactical.directionLabel} · ${Math.round(p.tactical.directionDeg)}°` : '—'}
+                {p.eventExists ? p.tactical.directionLabel : '—'}
               </span>
             </div>
             <div
@@ -204,11 +181,11 @@ export function TacticalCard({ p }: { p: SunsetPredictionOutput }) {
           <div className="mt-2.5 space-y-1.5 border-t border-[rgba(28,27,25,0.12)] pt-2 text-[12px] leading-snug">
             {hasLowCloud && lowBase !== null ? (
               <StatusLine
-                ok={aboveCloudBase}
+                ok={aboveLow}
                 text={
-                  aboveCloudBase
-                    ? `已升至低云底 ${Math.round(lowBase)}m 之上，视野越过低云`
-                    : `仍在低云底 ${Math.round(lowBase)}m 之下，可能被低云遮挡`
+                  aboveLow
+                    ? `已高于有云的低层等压面，仍需确认云顶高度`
+                    : `低层有云（最低采样高度 ${Math.round(lowBase)}m），可能遮挡视线`
                 }
               />
             ) : (
@@ -538,12 +515,12 @@ function ElevationIcon() {
 
 function lowDeckText(lowBaseM: number | null, lowTopM: number | null, groundMslM: number): string {
   if (lowBaseM === null || lowTopM === null) {
-    return `本站地面 ${Math.round(groundMslM)}m 已在低云等压面之上，低云层位于山下`;
+    return `未检测到显著低云`;
   }
   const aglOf = (msl: number) => Math.max(Math.round(msl - groundMslM), 0);
   const lowAgl = aglOf(lowBaseM);
   const topAgl = aglOf(lowTopM);
-  const base = `低云底约 ${Math.round(lowBaseM)}m（海拔）/ 距地 ${lowAgl}m`;
-  const top = topAgl > lowAgl ? `，云顶约 ${Math.round(lowTopM)}m / 距地 ${topAgl}m` : '';
+  const base = `低层有云采样高度约 ${Math.round(lowBaseM)}m（海拔）/ 距地 ${lowAgl}m`;
+  const top = topAgl > lowAgl ? `，最高采样层约 ${Math.round(lowTopM)}m / 距地 ${topAgl}m` : '';
   return `${base}${top}`;
 }

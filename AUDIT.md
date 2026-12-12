@@ -9,18 +9,20 @@
 
 | 项 | 值 |
 | --- | --- |
-| 代码状态 | 第十二轮复审计后（`main @ 0a7750f`） |
+| 代码状态 | 2026-12-13 审计后（起点 `5048ff1`） |
 | 类型 | 纯前端（无后端、无数据库、无 Key） |
-| 代码量 | `src/` 15,668 行（主引擎 3,777 行）；文件清单以 `git ls-files` 为准 |
-| 测试 | 16 文件 / **406 项**，全通过 |
-| 构建 | JS 528.30 kB（index 232.39 + vendor-react 142.90 + vendor-chart 153.01）/ gzip 177.72 kB；CSS 44.06 kB / gzip 9.67 kB |
+| 代码量 | `src/` 16,318 行（主引擎 3,779 行）；文件清单以 `git ls-files` 为准 |
+| 测试 | 17 文件 / **418 项**，全通过 |
+| 构建 | JS 528.66 kB（index 232.75 + vendor-react 142.90 + vendor-chart 153.01）/ gzip 178.03 kB；CSS 44.32 kB / gzip 9.70 kB |
 | 技术栈 | React 18 + TypeScript 5.6 + Vite 6 + Tailwind 3 + Zustand 5 + Chart.js 4 |
 | 部署 | Cloudflare Pages（`wrangler pages deploy dist`） |
 | 运行时依赖 | 4 个（chart.js / react / react-dom / zustand），**零私有包** |
 
 ### 最新的审计报告
 
-- `docs/AUDIT-2026-12-12-round2.md` —— 第十二轮独立复审计（**当前有效**）
+- [2026-12-13 数据、算法、前端与方法对照](docs/AUDIT-2026-12-13.md)
+
+- `docs/AUDIT-2026-12-12-round2.md` —— 第十二轮独立复审计
 - `docs/AUDIT-2026-12-12.md` —— 第十轮复审计
 - `docs/AUDIT-2026-12-05.md` —— 第九轮，已过期
 
@@ -48,9 +50,9 @@
 ```bash
 cd aetherglow
 
-# 1) 进本检查（不需要网络）
+# 1) 基本检查（不需要网络）
 npm run typecheck         # 预期：无输出，exit 0
-npm test                  # 预期：16 files / 406 passed
+npm test                  # 预期：17 files / 418 passed
 npm run audit:svg         # 预期：0 个低于 11px
 npm run build             # 预期：dist/ 生成
 
@@ -69,7 +71,7 @@ npm run validate -- labels.example.csv
 
 ### 数字对不上时的排查顺序
 
-1. `npm test` 是否 406 全绿？少一个文件说明 `vitest.config` 或文件没被识别。
+1. `npm test` 是否 418 全绿？少一个文件说明 `vitest.config` 或文件没被识别。
 2. 先读 `docs/AUDIT-2026-12-12-round2.md`（当前有效）与 `HANDOFF.md`。
    历史报告里的哈希描述的是当时的代码状态，不能用来描述当前实现。
 3. 跑 `scratch/anchor-baseline.ts`，10 个值必须与 `tests/golden.test.ts` 的
@@ -85,14 +87,14 @@ npm run validate -- labels.example.csv
 
 | 文件 | 行数 | 职责 |
 | --- | --- | --- |
-| `src/engine/types.ts` | 470 | **先读这个**。所有输入/输出契约都在这里 |
-| `src/engine/constants.ts` | 162 | 10 个等压面的角色、分级标尺、颜色主题 |
-| `src/engine/astro.ts` | 348 | NOAA 太阳位置、大圆几何、平流滞后 |
-| `src/engine/optics.ts` | 1,408 | **核心物理**。气柱、云微物理、光谱、臭氧 |
-| `src/engine/SunsetPhysicsEngine.ts` | ≈3,500 | **主引擎**。五步管线 + 评分 |
-| `src/data/openMeteo.ts` | 1,068 | 请求构造、解析、缓存、跨模型补齐 |
-| `src/data/ensemble.ts` | 615 | 集合预报概率（91.8 单位/次） |
-| `src/data/ozone.ts` | 156 | NASA POWER 臭氧柱量 |
+| `src/engine/types.ts` | 469 | **先读这个**。所有输入/输出契约都在这里 |
+| `src/engine/constants.ts` | 178 | 10 个等压面的角色、分级标尺、颜色主题 |
+| `src/engine/astro.ts` | 372 | NOAA 太阳位置、大圆几何、平流滞后 |
+| `src/engine/optics.ts` | 1,509 | **核心物理**。气柱、云微物理、光谱、臭氧 |
+| `src/engine/SunsetPhysicsEngine.ts` | 3,779 | **主引擎**。五步管线 + 评分 |
+| `src/data/openMeteo.ts` | 1,161 | 请求构造、解析、缓存、时区 |
+| `src/data/ensemble.ts` | 602 | 集合预报概率（91.8 单位/次） |
+| `src/data/ozone.ts` | 203 | NASA POWER 臭氧柱量 |
 
 ### 主引擎的五步（`SunsetPhysicsEngine.ts`）
 
@@ -123,11 +125,11 @@ Step 5 的 `vividnessOf()` 是「物理量 → 0–1.6 评分」的唯一换算�
 ### 次要（了解即可）
 
 ```
-src/render/sectionRenderer.ts   624 行   Canvas 剖面图（纯绘制，无物理）
-src/ui/                       3,008 行   11 个组件 + 9 张卡片
-src/state/store.ts              392 行   Zustand store（含请求竞态守卫）
-tools/validate.ts               850 行   离线回测脚手架
-tests/                        5,699 行   406 项
+src/render/sectionRenderer.ts   815 行   Canvas 剖面图（纯绘制，无物理）
+src/ui/                       4,931 行   11 个组件 + 9 张卡片
+src/state/store.ts              479 行   Zustand store（含请求竞态守卫）
+tools/validate.ts               873 行   联网重算与离线指标
+tests/                        5,823 行   418 项
 scratch/                        853 行   29 个一次性探针（非测试，可复现证据）
 ```
 
@@ -262,7 +264,7 @@ npx vitest run tests/golden.test.ts       # 10 项精确基线
 | 探针 | 验证什么 |
 | --- | --- |
 | `anchor-baseline.ts` | 10 个校准锚点的精确值（应与 `golden.test.ts` 一致到 4 位） |
-| `ceiling-probe.ts` | 网格搜索的鲜艳度上限（当前 1.0665，耗时约 2min） |
+| `ceiling-probe.ts` | 特定网格内的鲜艳度最大值，不能外推为全局上限 |
 | `r7-p201.ts` | 全液态 vs 全冰的相态影响（10.31%） |
 | `r7-ozone.ts` | 臭氧气团的角度依赖（90°→1.00，0°→13.55） |
 | `r4-probe.ts` | 单层满铺密云的有效照明度（应 ≈ 0） |
@@ -312,7 +314,7 @@ npx vitest run tests/golden.test.ts       # 10 项精确基线
 ```bash
 npm ci && npm run typecheck && npm test && npm run audit:svg && npm run build
 ```
-三者全过 + 406 项测试 = 包完整。
+三者全过 + 418 项测试 = 包完整。
 
 ---
 

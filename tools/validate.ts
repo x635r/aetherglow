@@ -5,7 +5,7 @@
  *
  * 背景（两套独立验证都指向同一结论）：
  *   · SunsetBot 自公布混淆矩阵：不烧类 93.7% 正确，其余五档只有 5–48%
- *   · Skyglow 严格 train/test：AUC 0.797，但 Brier 0.167 vs 基础率 0.1695
+ *   · Skyglow 严格 train/test：AUC 0.797，但 Brier 0.167（不与其他标签集直接比较）
  *   即：领域内所有系统的技能都集中在「不烧」这一侧，
  *   而"能否改进"必须先有一把尺子。
  *
@@ -688,6 +688,10 @@ async function main(): Promise<void> {
           row.mode,
           res.tzOffsetSeconds,
         );
+      if (!resolved.exists) {
+        skipped.push(`${row.date} 当地无${row.mode === 'sunrise' ? '日出' : '日落'}，跳过兜底时刻`);
+        continue;
+      }
       const model: ModelId = 'ecmwf';
       // **必须传臭氧**（第四轮 RES-12）：`predictSunset` 不传 `ozoneColumnDu`
       // 时用 300 DU 气候值，而线上 UI 会先用 NASA POWER 的真实柱量。
@@ -718,6 +722,10 @@ async function main(): Promise<void> {
         // 与线上 UI 同一口径（第四轮 RES-12）
         ozoneColumnDu: ozone?.totalColumnDu,
       });
+      if (p.primaryCompleteness === 0) {
+        skipped.push(`${row.date} 主模型无有效云量`);
+        continue;
+      }
       // 历史超过 3 天直接跳过集合预报请求，避免白烧 91.8 单位配额并撞 429
       let ensemble: Awaited<ReturnType<typeof fetchEnsembleProbability>> = null;
       if (isEnsembleEligible(resolved.eventMs)) {
@@ -774,12 +782,13 @@ async function main(): Promise<void> {
   const t = bestTss(burnP, obsBurn);
 
   console.log('\n═══ 结果 ═══');
+  console.log('历史重算未锁定预报起报批次，不能解释为提前预报技能。');
   console.log(`样本数: ${preds.length}    跳过: ${skipped.length}    烧的天数占比(基础率): ${(obsBurn.reduce((a: number, b: number) => a + b, 0) / obsBurn.length * 100).toFixed(1)}%`);
 
   console.log('\n— 二分类头 P(burn) —');
   const baseRate = obsBurn.reduce((a: number, b: number) => a + b, 0) / obsBurn.length;
   console.log(`  Brier       : ${brier(burnP, obsBurn).toFixed(4)}   (基础率 Brier ${(baseRate * (1 - baseRate)).toFixed(4)})`);
-  console.log(`  Brier Skill : ${brierSkill(burnP, obsBurn).toFixed(4)}   (>0 才赢过气候态)`);
+  console.log(`  Brier Skill : ${brierSkill(burnP, obsBurn).toFixed(4)}   (以本批样本发生率为参照)`);
   console.log(`  AUC         : ${auc(burnP, obsBurn).toFixed(4)}`);
   console.log(`  TSS@0.50    : ${tss(burnP, obsBurn, 0.5).toFixed(4)}`);
   console.log(`  TSS 最优    : ${t.tss.toFixed(4)} @ 阈值 ${t.threshold.toFixed(2)}   (in-sample，偏乐观)`);
@@ -800,7 +809,7 @@ async function main(): Promise<void> {
     const { tp, fp, tn, fn } = cv.pooledConfusion;
     const pooledText = Number.isFinite(cv.pooledOutTss) ? cv.pooledOutTss.toFixed(4) : '— (留出集缺正类或负类)';
     console.log(
-      `    留出汇总 TSS (pooled): ${pooledText}   [TP=${tp} FP=${fp} TN=${tn} FN=${fn}]   (相对 in-sample 最优 ${t.tss.toFixed(4)} 的落差 = 过拟合)`,
+      `    留出汇总 TSS (pooled): ${pooledText}   [TP=${tp} FP=${fp} TN=${tn} FN=${fn}]   (相对 in-sample 最优 ${t.tss.toFixed(4)} 的落差，可能包含分布变化)`,
     );
   } else {
     console.log('\n  交叉验证：不同日期 < 3 天，无法分组，以上 TSS 均为 in-sample（偏乐观）。');

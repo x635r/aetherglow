@@ -1,6 +1,7 @@
 import { Component, StrictMode, type ErrorInfo, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import { clearCache } from './data/openMeteo';
 import './styles/index.css';
 
 interface ErrorBoundaryState {
@@ -21,12 +22,7 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
   }
 
   handleClearAndReload = () => {
-    try {
-      window.localStorage.clear();
-      window.sessionStorage.clear();
-    } catch {
-      // ignore storage errors in private mode
-    }
+    clearCache();
     window.location.reload();
   };
 

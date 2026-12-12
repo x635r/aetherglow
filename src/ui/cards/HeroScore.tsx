@@ -13,7 +13,8 @@ export function HeroScore({ p }: { p: SunsetPredictionOutput }) {
   const theme = p.theme;
   const gradeIndex = GRADE_ORDER.indexOf(theme.key);
   const eventExists = p.eventExists;
-  const clock = eventExists ? localClock(p.timeline.peakMs, p.timezoneOffsetSeconds) : '—';
+  const hasWindow = eventExists && p.timeline.durationMin > 0;
+  const clock = hasWindow ? localClock(p.timeline.peakMs, p.timezoneOffsetSeconds) : '—';
   const eventClock = localClock(p.eventMs, p.timezoneOffsetSeconds);
   const sunLabel = p.mode === 'sunset' ? '日落' : '日出';
   const altDisplay = eventExists
@@ -305,7 +306,7 @@ export function HeroScore({ p }: { p: SunsetPredictionOutput }) {
 
               <div className="pl-4">
                 <div className="flex items-center gap-1 text-[11px] font-medium uppercase tracking-[0.1em] text-[#69645B]">
-                  <span>会烧概率</span>
+                  <span>会烧估计（未校准）</span>
                   <InfoTip
                     align="center"
                     text="达到小烧及以上的未校准估计。与鲜艳度强度分开表达，不等于集合预报概率。"
@@ -322,7 +323,7 @@ export function HeroScore({ p }: { p: SunsetPredictionOutput }) {
                     className="num mt-1 font-mono text-[11px] text-[#69645B]"
                     title={`ECMWF ${p.dual.ensemble.members} 个集合成员的原始频率，仍需可靠性校准`}
                   >
-                    集合 {Math.round(p.dual.ensemble.probability * 100)}% · n={p.dual.ensemble.members}
+                    集合频率 {Math.round(p.dual.ensemble.probability * 100)}% · n={p.dual.ensemble.members}
                   </div>
                 )}
               </div>
@@ -351,7 +352,7 @@ export function HeroScore({ p }: { p: SunsetPredictionOutput }) {
 
               <p className="mt-2 text-[12px] leading-relaxed text-[#46433D]">
                 {eventExists
-                  ? `${stageName(p.sunAltitudeDeg)} · 建议提前抵达并观察云况`
+                  ? hasWindow ? `${stageName(p.sunAltitudeDeg)} · 建议提前抵达并观察云况` : '未形成持续拍摄窗口'
                   : `本日无${sunLabel} · 极昼/极夜期间无常规拍摄窗口`}
               </p>
             </div>
@@ -363,8 +364,8 @@ export function HeroScore({ p }: { p: SunsetPredictionOutput }) {
                 sub={!eventExists ? `本日无${sunLabel}` : p.timeline.durationMin > 0 ? '有效窗口' : '无有效窗口'}
               />
               <LedgerRow
-                label="二烧概率"
-                value={eventExists ? `${Math.round(p.timeline.afterglowProbability * 100)}%` : '—'}
+                label={p.mode === 'sunrise' ? '晨前霞指数' : '二烧指数'}
+                value={eventExists ? `${Math.round(p.timeline.afterglowProbability * 100)}/100` : '—'}
                 sub={
                   !eventExists
                     ? `本日无${sunLabel}`
@@ -482,7 +483,7 @@ function stageName(altitude: number): string {
   if (altitude > 2) return '金色时刻';
   if (altitude > -1) return '地平线一烧';
   if (altitude > -3) return '绯红高峰';
-  if (altitude > -6) return '紫霞二烧';
+  if (altitude > -6) return '民用曙暮光';
   if (altitude > -10) return '天边余晖';
   return '蓝调时刻';
 }

@@ -269,6 +269,7 @@ export interface VetoFlag {
 }
 
 export interface SpectralReport {
+  pm25Measured?: boolean;
   aod: number;
   pm25: number;
   dust: number;
@@ -283,7 +284,7 @@ export interface SpectralReport {
   toneLabel: string;
   /** 水晶红加成 */
   crystal: boolean;
-  /** 气溶胶数据是否真实可用（false = 接口缺测，此时不做任何色彩加成/惩罚） */
+  /** 气溶胶数据是否真实可用（false = 缺测，按背景值保守估计） */
   available: boolean;
   /** 臭氧总柱量 (DU) 及是否为实测值 */
   ozoneDu: number;

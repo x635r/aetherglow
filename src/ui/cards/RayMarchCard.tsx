@@ -125,7 +125,7 @@ export function RayMarchCard() {
       focusLevel,
       cotFactor: activeCot,
       sightAzimuthDeg: sun.azimuth,
-      aod: p?.spectral.available ? p.spectral.aod : undefined,
+      aod: p?.spectral.aod,
       ozoneDu: p?.spectral.ozoneMeasured ? p.spectral.ozoneDu : undefined,
     });
   }, [
@@ -139,7 +139,6 @@ export function RayMarchCard() {
     activeObserverAgl,
     focusLevel,
     activeCot,
-    p?.spectral.available,
     p?.spectral.aod,
     p?.spectral.ozoneMeasured,
     p?.spectral.ozoneDu,
@@ -205,7 +204,7 @@ export function RayMarchCard() {
             {p
               ? polarMode
                 ? `极昼 / 极夜状态 · 本日无${sunWord}事件，以下 0–450km 垂直剖面仅展示当前参考时刻大气结构。`
-                : `沿太阳方位角 ${sun.azimuth.toFixed(0)}°（${p.tactical.directionLabel}）的 0–450km 垂直剖面。虚线为等压面与群青地影线，朱红赭金线为受光层光路，胭脂红叉表示被地形切断。`
+                : `沿太阳方位角 ${sun.azimuth.toFixed(0)}°的 0–450km 垂直剖面。虚线为等压面与群青地影线，朱红赭金线为受光层光路，胭脂红叉表示被地形切断。`
               : '正在建立光路网格…'}
           </p>
         </div>

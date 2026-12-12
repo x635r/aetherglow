@@ -39,6 +39,7 @@ import {
   sunPosition,
 } from './astro';
 import {
+  CLIMATOLOGICAL_AOD,
   EARTH_RADIUS_KM,
   GRADE_THEME,
   GRADES,
@@ -444,7 +445,7 @@ export interface VerticalProfile {
     humidity: number;
     visibilityM: number;
     /** 跨模型借用的标量来源；null 表示没有有效来源 */
-    scalarSources: Partial<Record<'boundaryLayerM' | 'freezingLevelM' | 'visibilityM', ModelId | null>>;
+    scalarSources: Partial<Record<'boundaryLayerM' | 'freezingLevelM' | 'visibilityM' | 'totalColumnWaterVapour', ModelId | null>>;
     cloudTotal: number;
     cloudLow: number;
     cloudMid: number;
@@ -704,9 +705,9 @@ export function parseVerticalCloudProfile(
     return picked.valid ? picked.value : fallback;
   };
 
-  const scalarSources: Partial<Record<'boundaryLayerM' | 'freezingLevelM' | 'visibilityM', ModelId | null>> = {};
+  const scalarSources: Partial<Record<'boundaryLayerM' | 'freezingLevelM' | 'visibilityM' | 'totalColumnWaterVapour', ModelId | null>> = {};
   const borrowScalar = (
-    field: 'boundaryLayerM' | 'freezingLevelM' | 'visibilityM',
+    field: 'boundaryLayerM' | 'freezingLevelM' | 'visibilityM' | 'totalColumnWaterVapour',
   ): number => {
     const own = weightedScalar(field);
     if (own.valid) {
@@ -793,7 +794,7 @@ export function parseVerticalCloudProfile(
       shortwaveRadiation: wpick('shortwaveRadiation'),
       terrestrialRadiation: wpick('terrestrialRadiation'),
       cape: wpick('cape'),
-      totalColumnWaterVapour: wpick('totalColumnWaterVapour'),
+      totalColumnWaterVapour: borrowScalar('totalColumnWaterVapour'),
     },
     cloudBaseM: withCloud.length ? withCloud[0].heightM : null,
     cloudTopM: withCloud.length ? withCloud[withCloud.length - 1].heightM : null,
@@ -1487,6 +1488,7 @@ export function sampleAerosol(
   aerosolAvailable: boolean;
   /** PM2.5 与 dust 是否都为本模型真实观测（第七轮 P1-05） */
   particulateMeasured: boolean;
+  pm25Measured: boolean;
   /** 相对湿度是否为真实观测（第七轮 P2-05） */
   humidityMeasured: boolean;
 } {
@@ -1515,20 +1517,12 @@ export function sampleAerosol(
 
   const validAcc = { aod: 0, pm25: 0, dust: 0, pm10: 0, humidity: 0 };
   const validW = { aod: 0, pm25: 0, dust: 0, pm10: 0, humidity: 0 };
-  const rawAcc = { aod: 0, pm25: 0, dust: 0, pm10: 0, humidity: 0 };
   let wTotal = 0;
   let sampled = 0;
 
   for (const r of list) {
     if (!r.samples.length) continue;
     const w = r.ringKm === 0 ? 0.66 : 0.34;
-    const xs = r.samples.map((s) => s.timeMs);
-    rawAcc.aod += samplePiecewise(xs, r.samples.map((s) => s.aod), timeMs) * w;
-    rawAcc.pm25 += samplePiecewise(xs, r.samples.map((s) => s.pm25), timeMs) * w;
-    rawAcc.dust += samplePiecewise(xs, r.samples.map((s) => s.dust), timeMs) * w;
-    rawAcc.pm10 += samplePiecewise(xs, r.samples.map((s) => s.pm10), timeMs) * w;
-    rawAcc.humidity += samplePiecewise(xs, r.samples.map((s) => s.humidity), timeMs) * w;
-
     const fAod = sampleField(r.samples, (s) => s.aod, (s) => s.aodValid !== false);
     if (fAod.valid) {
       validAcc.aod += fAod.value * w;
@@ -1560,19 +1554,19 @@ export function sampleAerosol(
   }
 
   const halfWeight = wTotal * 0.5;
-  const rawDenom = wTotal || 1;
   const aerosolAvailable = sampled > 0 && wTotal > 0 && validW.aod >= halfWeight;
   const particulateMeasured = sampled > 0 && wTotal > 0 && validW.pm25 >= halfWeight && validW.dust >= halfWeight;
   const humidityMeasured = sampled > 0 && wTotal > 0 && validW.humidity >= halfWeight;
 
   return {
-    aod: validW.aod > 0 ? validAcc.aod / validW.aod : rawAcc.aod / rawDenom,
-    pm25: validW.pm25 > 0 ? validAcc.pm25 / validW.pm25 : rawAcc.pm25 / rawDenom,
-    dust: validW.dust > 0 ? validAcc.dust / validW.dust : rawAcc.dust / rawDenom,
-    pm10: validW.pm10 > 0 ? validAcc.pm10 / validW.pm10 : rawAcc.pm10 / rawDenom,
-    humidity: validW.humidity > 0 ? validAcc.humidity / validW.humidity : rawAcc.humidity / rawDenom,
+    aod: validW.aod > 0 ? validAcc.aod / validW.aod : CLIMATOLOGICAL_AOD,
+    pm25: validW.pm25 > 0 ? validAcc.pm25 / validW.pm25 : 20,
+    dust: validW.dust > 0 ? validAcc.dust / validW.dust : 10,
+    pm10: validW.pm10 > 0 ? validAcc.pm10 / validW.pm10 : 30,
+    humidity: validW.humidity > 0 ? validAcc.humidity / validW.humidity : 55,
     aerosolAvailable,
     particulateMeasured,
+    pm25Measured: sampled > 0 && validW.pm25 >= halfWeight,
     humidityMeasured,
   };
 }
@@ -1974,6 +1968,8 @@ function evaluateSnapshot(
   });
 
   // 逐帧否决条件要先算 —— 云海反转会改写低云层的 lit/cover。
+  spectral.pm25Measured = aer.pm25Measured;
+
   // 传入 `aer.aod`：能见度缺测时用它反演有效能见度（第七轮 P1-03）。
   const guards = frameGuardsOf(profile, observerMslM, aer.aod);
   const cloudSea = { active: guards.cloudSeaActive, lowCover: guards.cloudSeaLowCover };
@@ -2834,9 +2830,11 @@ function buildTactical(p: {
       ? '存在双层云幕：以高云为背景、黄金层为前景，形成纵深。'
       : '寻找水面/湿地/玻璃幕墙做反射面，扩大可拍色彩面积。';
 
-  const isoHint = spectral.aod > 0.5
+  const isoHint = !spectral.available
+    ? '气溶胶缺测，请现场检查通透度后再确定曝光。'
+    : spectral.aod > 0.5
     ? `AOD ${spectral.aod.toFixed(2)} 偏高，画面偏灰：ISO 100 + 轻度去雾后期。`
-    : `空气通透（AOD ${spectral.aod.toFixed(2)}），ISO 100 长曝 1–8s 可拉出丝绢云流。`;
+    : `参考 AOD ${spectral.aod.toFixed(2)}，ISO 100 长曝 1–8s 可拉出丝绢云流。`;
 
   const godRayProbability = clamp(p.godRay, 0, 0.95);
   const godRayNote = godRayProbability > 0.55
@@ -2856,6 +2854,20 @@ function buildTactical(p: {
     compositionHint,
     isoHint,
   };
+}
+
+/** 仅报告主峰所在的连续达标区间。采样点本身不额外占用一个步长。 */
+export function peakWindow(series: Pick<TimeSample, 'timeMs' | 'vividness'>[], peakIdx: number) {
+  const peak = series[peakIdx];
+  if (!peak || peak.vividness < 0.12) return { onsetMs: null, endMs: null, durationMin: 0 };
+  const threshold = Math.max(0.12, peak.vividness * 0.35);
+  let first = peakIdx;
+  let last = peakIdx;
+  while (first > 0 && series[first - 1].vividness >= threshold) first--;
+  while (last + 1 < series.length && series[last + 1].vividness >= threshold) last++;
+  const onsetMs = series[first].timeMs;
+  const endMs = series[last].timeMs;
+  return { onsetMs, endMs, durationMin: Math.round((endMs - onsetMs) / 60000) };
 }
 
 /**
@@ -3005,21 +3017,7 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
   const peak = series[peakIdx];
   const peakSnap = snapshots[peakIdx];
 
-  const threshold = Math.max(0.12, peak.vividness * 0.35);
-  let onsetIdx: number | null = null;
-  for (let i = 0; i <= peakIdx; i++) {
-    if (series[i].vividness >= threshold) {
-      onsetIdx = i;
-      break;
-    }
-  }
-  let endIdx: number | null = null;
-  for (let i = peakIdx; i < series.length; i++) {
-    if (series[i].vividness >= threshold) endIdx = i;
-  }
-
-  const onset = onsetIdx !== null ? series[onsetIdx] : null;
-  const endS = endIdx !== null ? series[endIdx] : null;
+  const { onsetMs, endMs, durationMin } = peakWindow(series, peakIdx);
 
   // ── 二烧（紫霞 / afterglow）──
   //
@@ -3120,10 +3118,10 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
   const afterglowProbability = clamp(afterglowVivid / 1.05, 0, 0.92);
 
   const timeline: TimelineReport = {
-    onsetMs: onset ? onset.timeMs : null,
+    onsetMs,
     peakMs: peak.timeMs,
-    endMs: endS ? endS.timeMs : null,
-    durationMin: onset && endS ? Math.round((endS.timeMs - onset.timeMs) / 60000) + 2 : 0,
+    endMs,
+    durationMin,
     peakVividness: peak.vividness,
     peakScore: peak.score,
     afterglowProbability,
@@ -3362,9 +3360,13 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
   // ── 多模型对照 ──
   const compare = (input.compareModels ?? (['ecmwf', 'gfs', 'icon'] as ModelId[])).filter((m) => bundle.models[m]);
   const cloudCoverageOf = (model: ModelId): number => {
-    let valid = 0;
-    let total = 0;
-    for (const ring of bundle.models[model]?.rings ?? []) {
+    const rings = bundle.models[model]?.rings ?? [];
+    if (!rings.length) return 0;
+    // 逐环归一，缺失环计零，避免单个环的密集采样掩盖其他环缺测。
+    let sum = 0;
+    for (const ring of rings) {
+      let valid = 0;
+      let total = 0;
       for (const sample of ring.samples) {
         if (Math.abs(sample.timeMs - eventMs) > 90 * 60000) continue;
         for (const k of LEVEL_KEYS) {
@@ -3372,8 +3374,9 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
           if ((sample.cloudValid?.[k] ?? true) && Number.isFinite(sample.cloud[k])) valid++;
         }
       }
+      if (total) sum += valid / total;
     }
-    return total ? valid / total : 0;
+    return sum / rings.length;
   };
 
   // **每个模型必须用自己那份剖面算否决条件**。上一版对所有模型都复用主源的

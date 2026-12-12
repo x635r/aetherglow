@@ -15,7 +15,7 @@
  */
 
 import { clamp } from '../engine/astro';
-import { LEVEL_BY_KEY, RING_KM, TIMELINE_START_MIN, TIMELINE_END_MIN } from '../engine/constants';
+import { LEVEL_BY_KEY, RING_KM, timelineBounds } from '../engine/constants';
 import { CLOUD_OVERLAP_DECORR_KM, cloudLitFactor } from '../engine/optics';
 import type { SunMode } from '../engine/types';
 
@@ -32,7 +32,7 @@ const RING_W = [0.6, 0.28, 0.12] as const;
  * （`x-ratelimit-cost: 91.8`），而免费额度是 **600 单位/分钟** ——
  * 也就是**每分钟只能发起约 6 次集合请求**。
  */
-const ENS_CACHE_PREFIX = 'aetherglow:ens:v1:';
+const ENS_CACHE_PREFIX = 'aetherglow:ens:v2:';
 const ENS_CACHE_TTL_MS = 30 * 60 * 1000;
 const ensInflight = new Map<string, Promise<EnsembleProbability | null>>();
 
@@ -180,7 +180,7 @@ function isoToUtcMs(raw: string | number, offsetSeconds: number): number {
 
 /** 分段线性插值（与引擎一致，避免引入依赖） */
 function interp(xs: number[], ys: number[], x: number): number {
-  if (!xs.length) return 0;
+  if (!xs.length || x < xs[0] || x > xs[xs.length - 1]) return Number.NaN;
   if (x <= xs[0]) return ys[0];
   if (x >= xs[xs.length - 1]) return ys[ys.length - 1];
   let lo = 0;
@@ -190,6 +190,7 @@ function interp(xs: number[], ys: number[], x: number): number {
     if (xs[mid] <= x) lo = mid;
     else hi = mid;
   }
+  if (xs[lo] === x) return ys[lo];
   const span = xs[hi] - xs[lo];
   if (span <= 0) return ys[lo];
   return ys[lo] + ((x - xs[lo]) / span) * (ys[hi] - ys[lo]);
@@ -298,8 +299,9 @@ export async function fetchEnsembleProbability(
   const { point, eventMs, mode, force } = opts;
   if (!Number.isFinite(eventMs)) return null;
 
-  // 缓存键纳入 mode 并使用 toFixed(4) 与主缓存对齐
-  const cacheKey = `${ENS_CACHE_PREFIX}${point.lat.toFixed(4)}|${point.lon.toFixed(4)}|${mode}|${new Date(eventMs).toISOString().slice(0, 13)}`;
+  const step = opts.stepMin ?? 10;
+  if (!Number.isInteger(step) || step < 1 || step > 60) return null;
+  const cacheKey = `${ENS_CACHE_PREFIX}${point.lat.toFixed(4)}|${point.lon.toFixed(4)}|${mode}|${eventMs}|${step}|${opts.azimuthDeg}`;
   if (!force) {
     try {
       const raw = localStorage.getItem(cacheKey);
@@ -450,7 +452,7 @@ async function fetchEnsembleProbabilityUncached(
   const axisPerRing: Array<{ times: number[]; indices: number[] }> = ENS_RINGS.map((_, ri) => {
     const resp = arr[ri] as { hourly?: EnsHourly; utc_offset_seconds?: number } | undefined;
     const off = Number.isFinite(resp?.utc_offset_seconds) ? (resp!.utc_offset_seconds as number) : offset;
-    return extractRingTimeAxis(resp?.hourly, off) ?? firstAxis;
+    return extractRingTimeAxis(resp?.hourly, off) ?? { times: [], indices: [] };
   });
 
   // 找出成员编号
@@ -478,8 +480,9 @@ async function fetchEnsembleProbabilityUncached(
   };
 
   // 事件时刻窗口
-  const fromMs = eventMs + TIMELINE_START_MIN * 60000;
-  const toMs = eventMs + TIMELINE_END_MIN * 60000;
+  const { startMin, endMin } = timelineBounds(opts.mode);
+  const fromMs = eventMs + startMin * 60000;
+  const toMs = eventMs + endMin * 60000;
 
   type RingSeries = {
     low: number[];

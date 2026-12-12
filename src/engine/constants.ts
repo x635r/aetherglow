@@ -66,6 +66,9 @@ export const LEVEL_BY_KEY: Record<LevelKey, (typeof PRESSURE_LEVELS)[number]> = 
 export const TIMELINE_START_MIN = -20;
 export const TIMELINE_END_MIN = 40;
 
+/** 缺测时用于光路计算的城市背景假设，不能作为实测值展示。 */
+export const CLIMATOLOGICAL_AOD = 0.22;
+
 /**
  * 按朝霞/晚霞模式返回对称时间轴边界（相对事件时刻的分钟偏移）。
  *  · sunset : [-20, +40] min（日落后暮光与二烧）

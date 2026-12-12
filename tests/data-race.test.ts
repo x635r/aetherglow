@@ -137,6 +137,18 @@ describe('数据请求取消与共享生命周期', () => {
     expect(Number.isNaN(result!.peakOffsetP50)).toBe(true);
   });
 
+  it('朝霞集合按 -40 至 +20 分钟采样，拒绝无效步长', async () => {
+    const raw = [0, 1, 2].map(() => responseFor(memberFields(
+      [16, 17, 18].map(h => `${TODAY_ISO}T${h}:00`)), 28800));
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(raw))));
+    const offsets = new Set<number>();
+    const opts = { ...ensembleOptions(), mode: 'sunrise' as const,
+      altitudeAt: (t: number) => { offsets.add((t - EVENT) / 60000); return -1; } };
+    expect(await fetchEnsembleProbability({ ...opts, stepMin: 0 })).toBeNull();
+    expect(await fetchEnsembleProbability(opts)).not.toBeNull();
+    expect([...offsets]).toEqual([-40, -30, -20, -10, 0, 10, 20]);
+  });
+
   it('每个集合环使用自己的时区时间轴，跨时区不会制造假峰值', async () => {
     const fetchMock = vi.fn(() => {
       const raw = [
@@ -149,11 +161,8 @@ describe('数据请求取消与共享生命周期', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const result = await fetchEnsembleProbability(ensembleOptions(31.24));
-    expect(result).not.toBeNull();
-    expect(result!.probability).toBe(0);
-    expect(result!.p50).toBe(0);
-    expect(Number.isNaN(result!.peakOffsetP50)).toBe(true);
+    // 第二环与整个窗口无交集，不能拿末值冒充事件时刻的晴空。
+    expect(await fetchEnsembleProbability(ensembleOptions(31.24))).toBeNull();
   });
 });
 
@@ -207,6 +216,19 @@ describe('P1-1 部分模型缓存兜底与 P2-1 臭氧缓存防未来泄露', ()
     expect(cachedOnly.bundle.models.gfs.rings[0].samples).toHaveLength(1);
   });
 
+  it('同日并发与反向查询分别取各自截止时刻的最近臭氧观测', async () => {
+    vi.stubGlobal('localStorage', new MemoryStorage());
+    const point = { lat: 31, lon: 121 };
+    const am = Date.UTC(2026, 9, 15);
+    const pm = am + 36000000;
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      properties: { parameter: { TO3: { '2026101500': 280, '2026101510': 340 } } },
+    }))));
+    const values = await Promise.all([pm, am].map(t => fetchOzoneColumn(point, t)));
+    expect(values.map(v => v?.totalColumnDu)).toEqual([340, 280]);
+    expect((await fetchOzoneColumn(point, pm))?.totalColumnDu).toBe(340);
+  });
+
   it('P2-1: 同 UTC 日历史日落缓存不得被更早的日出查询命中（严禁未来信息泄露）', async () => {
     vi.stubGlobal('localStorage', new MemoryStorage());
     const point = { lat: 31.23, lon: 121.47 };
@@ -232,7 +254,7 @@ describe('P1-1 部分模型缓存兜底与 P2-1 臭氧缓存防未来泄露', ()
     );
     vi.stubGlobal('fetch', fetchMock);
 
-    // 先查日落，写入 10:00Z (340 DU) 到同日缓存键
+    // 先查日落，写入 10:00Z (340 DU) 到对应小时缓存键
     const sunsetRes = await fetchOzoneColumn(point, sunsetMs);
     expect(sunsetRes).not.toBeNull();
     expect(sunsetRes!.totalColumnDu).toBe(340);

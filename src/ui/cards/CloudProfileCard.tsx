@@ -197,7 +197,8 @@ export function CloudProfileCard({ p }: { p: SunsetPredictionOutput }) {
 export function AerosolGauge({ p, embedded = false }: { p: SunsetPredictionOutput; embedded?: boolean }) {
   const s = p.spectral;
   const aodMax = 1.0;
-  const aodPct = Math.min(s.aod / aodMax, 1);
+  const aodPct = s.available ? Math.min(s.aod / aodMax, 1) : 0;
+  const aodText = s.available ? s.aod.toFixed(2) : '—';
   const visMax = 40;
   const visPct = Math.min(s.visibilityKm / visMax, 1);
 
@@ -214,7 +215,7 @@ export function AerosolGauge({ p, embedded = false }: { p: SunsetPredictionOutpu
 
   const content = (
     <div className="flex flex-col items-center">
-      <GaugeSvg value={aodPct} color={toneColor} label="AOD" display={s.aod.toFixed(2)} sub="550nm" />
+      <GaugeSvg value={aodPct} color={toneColor} label="AOD" display={aodText} sub="550nm" />
 
       <div className="mt-1.5 w-full space-y-2">
         <MiniMeter label="能见度" value={`${s.visibilityKm.toFixed(0)} km`} pct={visPct} color="#274472" />
@@ -223,7 +224,7 @@ export function AerosolGauge({ p, embedded = false }: { p: SunsetPredictionOutpu
       </div>
 
       <div className="mt-2.5 grid w-full grid-cols-2 gap-1.5">
-        <PairStat label="PM2.5" value={`${s.pm25.toFixed(0)}`} unit="µg/m³" />
+        <PairStat label="PM2.5" value={s.pm25Measured ? s.pm25.toFixed(0) : '—'} unit="µg/m³" />
         <PairStat label="湿度" value={`${s.humidity.toFixed(0)}`} unit="%" />
         <PairStat
           className="col-span-2"
@@ -260,7 +261,7 @@ export function AerosolGauge({ p, embedded = false }: { p: SunsetPredictionOutpu
           <div className="min-w-0">
             <h3 className="bento-title text-[#1C1B19]">CAMS 光谱消光</h3>
             <p className="mt-0.5 text-[12px] leading-snug text-[#69645B] break-anywhere">
-              {s.toneLabel} · AOD {s.aod.toFixed(2)}
+              {s.toneLabel} · AOD {aodText}
             </p>
           </div>
           <InfoTip text="AOD（550nm 气溶胶光学厚度）主导色彩饱和度：低 AOD + 高能见度 = 瑞利主导的纯净绯红；高 AOD + 高湿 = 米氏散射洗白。饱和度增益与浑浊惩罚直接乘入鲜艳度。" />
@@ -274,7 +275,7 @@ export function AerosolGauge({ p, embedded = false }: { p: SunsetPredictionOutpu
     <Panel
       className="col-span-full sm:col-span-6 lg:col-span-3 xl:col-span-2"
       title="CAMS 光谱消光"
-      subtitle={`${s.toneLabel} · AOD ${s.aod.toFixed(2)}`}
+      subtitle={`${s.toneLabel} · AOD ${aodText}`}
       right={<InfoTip text="AOD（550nm 气溶胶光学厚度）主导色彩饱和度：低 AOD + 高能见度 = 瑞利主导的纯净绯红；高 AOD + 高湿 = 米氏散射洗白。饱和度增益与浑浊惩罚直接乘入鲜艳度。" />}
       bodyClass="!pt-0"
     >

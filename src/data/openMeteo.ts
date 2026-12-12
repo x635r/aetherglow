@@ -9,7 +9,7 @@
  */
 
 import { clamp, sunEvent, sunPosition, destinationPoint } from '../engine/astro';
-import { LEVEL_KEYS, PRESSURE_LEVELS, RING_KM } from '../engine/constants';
+import { CLIMATOLOGICAL_AOD, LEVEL_KEYS, PRESSURE_LEVELS, RING_KM } from '../engine/constants';
 import type { LevelKey } from '../engine/constants';
 import type {
   AerosolSample,
@@ -401,6 +401,22 @@ export function estimateOffsetSeconds(lon: number): number {
   return Math.round(lon / 15) * 3600;
 }
 
+/** ISO 小时序列仍按 API 固定偏移解析。当地日期和显示时钟按事件时刻的 IANA 规则。 */
+export function offsetAt(ms: number, zone: string | undefined, fallback: number): number {
+  if (!zone) return fallback;
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: zone, timeZoneName: 'longOffset',
+    }).formatToParts(ms);
+    const name = parts.find(p => p.type === 'timeZoneName')?.value;
+    if (name === 'GMT') return 0;
+    const m = /^GMT([+-])(\d{2}):(\d{2})$/.exec(name ?? '');
+    return m ? (m[1] === '-' ? -1 : 1) * (+m[2] * 3600 + +m[3] * 60) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export interface ResolvedEvent {
   eventMs: number;
   azimuthDeg: number;
@@ -427,13 +443,15 @@ export function resolveEvent(
   dateISO: string,
   mode: 'sunrise' | 'sunset',
   tzOffsetSeconds?: number,
+  zone?: string,
 ): ResolvedEvent {
   const offset =
     typeof tzOffsetSeconds === 'number' && Number.isFinite(tzOffsetSeconds)
       ? tzOffsetSeconds
       : estimateOffsetSeconds(point.lon);
   const [y, mo, d] = dateISO.split('-').map(Number);
-  const localMidnightUtc = Date.UTC(y, mo - 1, d, 0, 0) - offset * 1000;
+  const midnight = Date.UTC(y, mo - 1, d);
+  const localMidnightUtc = midnight - offsetAt(midnight - offset * 1000, zone, offset) * 1000;
 
   // 从本地零点稍早处开始（-2h 覆盖时区估算误差），扫到 +36h，
   // 然后**按本地日期筛选**，保证拿到的是当天的那个事件。
@@ -441,7 +459,7 @@ export function resolveEvent(
   const candidates = sunEventsInWindow(searchFrom, 38, point.lat, point.lon, mode);
 
   const localDateOf = (ms: number): string =>
-    new Date(ms + offset * 1000).toISOString().slice(0, 10);
+    new Date(ms + offsetAt(ms, zone, offset) * 1000).toISOString().slice(0, 10);
 
   const onDay = candidates.find((ms) => localDateOf(ms) === dateISO);
   const dayStartMs = localMidnightUtc;
@@ -672,7 +690,7 @@ function buildAerosol(hourly: OmHourly, offsetSeconds: number): AerosolSample[] 
 }
 
 /** 气溶胶缺测时的气候学中值（典型城市背景 AOD@550nm） */
-export const CLIMATOLOGICAL_AOD = 0.22;
+export { CLIMATOLOGICAL_AOD };
 
 // ═══════════════════════════════════════════════════════════════════════════
 // URL 构造（保留安全逗号列表未编码，减少 URL 长度膨胀）
@@ -807,14 +825,14 @@ export async function loadForecastBundle(opts: LoadOptions): Promise<LoadResult>
   const missingModels = models.filter((m) => !cachedModels.has(m));
   const hasAnyCachedModel = cachedEntry != null && models.some((m) => cachedModels.has(m));
   if (cachedEntry && !cachedEntry.stale && missingModels.length === 0) {
-    const finalResolved = resolveEvent(point, dateISO, mode, cachedEntry.value.tzOffsetSeconds);
+    const finalResolved = resolveEvent(point, dateISO, mode, cachedEntry.value.tzOffsetSeconds, cachedEntry.value.tzName);
     return hydrate(cachedEntry.value, ringPoints, grid, models, finalResolved, true);
   }
 
   // 配额冷却期仅读本地缓存：只要命中至少一个请求模型的未超 24h 缓存即返回，否则明确报错
   if (cacheOnly) {
     if (cachedEntry && hasAnyCachedModel) {
-      const finalResolved = resolveEvent(point, dateISO, mode, cachedEntry.value.tzOffsetSeconds);
+      const finalResolved = resolveEvent(point, dateISO, mode, cachedEntry.value.tzOffsetSeconds, cachedEntry.value.tzName);
       return hydrate(cachedEntry.value, ringPoints, grid, models, finalResolved, true, {
         stale: cachedEntry.stale,
         staleAgeMs: cachedEntry.ageMs,
@@ -917,7 +935,7 @@ export async function loadForecastBundle(opts: LoadOptions): Promise<LoadResult>
         `[aetherglow] 网络请求失败，回退到 ${ageMin} 分钟前的缓存数据：`,
         (err as Error).message,
       );
-      const finalResolved = resolveEvent(point, dateISO, mode, cachedEntry.value.tzOffsetSeconds);
+      const finalResolved = resolveEvent(point, dateISO, mode, cachedEntry.value.tzOffsetSeconds, cachedEntry.value.tzName);
       return hydrate(cachedEntry.value, ringPoints, grid, models, finalResolved, true, {
         stale: cachedEntry.stale,
         staleAgeMs: cachedEntry.ageMs,
@@ -939,10 +957,10 @@ export async function loadForecastBundle(opts: LoadOptions): Promise<LoadResult>
   const aq = aqRaw ? asArray(aqRaw) : [];
   const tzOffsetSeconds =
     cachedBase?.tzOffsetSeconds ?? firstFc[0]?.utc_offset_seconds ?? estimateOffsetSeconds(point.lon);
-  const tzName = cachedBase?.tzName ?? firstFc[0]?.timezone ?? 'GMT';
+  const tzName = cachedBase?.tzName ?? firstFc[0]?.timezone ?? (tzOffsetSeconds === 0 ? 'GMT' : '当地时间');
 
   // 拿到 API 真实 tzOffsetSeconds 后重算事件时刻与方位
-  const finalResolved = resolveEvent(point, dateISO, mode, tzOffsetSeconds);
+  const finalResolved = resolveEvent(point, dateISO, mode, tzOffsetSeconds, tzName);
 
   const elevations = elRaw?.elevation ?? ringPoints.map(() => 0);
   const hasNewTerrain = elRaw != null && Array.isArray(elRaw.elevation) && elRaw.elevation.length > 0;
@@ -1066,58 +1084,6 @@ function hasRealGph(responses: Array<OmPointResponse | undefined>): boolean {
   return false;
 }
 
-/**
- * 用其他模型的非空值补齐本模型缺失的大尺度标量。
- */
-function backfillModelScalars(datasets: Record<ModelId, ModelDataset>, models: ModelId[]): void {
-  const fields = ['boundaryLayerM', 'freezingLevelM', 'visibilityM', 'totalColumnWaterVapour'] as const;
-  for (const m of models) {
-    const ds = datasets[m];
-    if (!ds?.rings.length) continue;
-    const donors = models
-      .filter((x) => x !== m)
-      .map((x) => datasets[x])
-      .filter((d) => d?.rings?.length);
-
-    for (const field of fields) {
-      const allowZero = field === 'freezingLevelM' || field === 'boundaryLayerM';
-      const isValidDonorSample = (s: HourlySample): boolean => {
-        const v = s[field];
-        if (typeof v !== 'number' || !Number.isFinite(v)) return false;
-        if (s.scalarValid?.[field] === true) return allowZero ? v >= 0 : v > 0;
-        return v > 0;
-      };
-
-      for (const ring of ds.rings) {
-        const donorRing = donors
-          .map((d) => d.rings.find((r) => r.ringKm === ring.ringKm))
-          .find((r) => r && r.samples.some(isValidDonorSample));
-        if (!donorRing) continue;
-        for (const sample of ring.samples) {
-          const own = sample[field] ?? 0;
-          const ownValid = sample.scalarValid?.[field] === true || (sample.scalarValid?.[field] === undefined && own > 0);
-          if (ownValid) continue;
-          let best: HourlySample | null = null;
-          let bestDt = Infinity;
-          for (const ds2 of donorRing.samples) {
-            if (!isValidDonorSample(ds2)) continue;
-            const dt = Math.abs(ds2.timeMs - sample.timeMs);
-            if (dt < bestDt) {
-              bestDt = dt;
-              best = ds2;
-            }
-          }
-          const borrowed = best?.[field];
-          if (typeof borrowed === 'number' && Number.isFinite(borrowed) && bestDt <= 45 * 60000) {
-            sample[field] = borrowed;
-            if (sample.scalarValid) sample.scalarValid[field] = true;
-          }
-        }
-      }
-    }
-  }
-}
-
 function hydrate(
   payload: CachedBundle,
   ringPoints: GeoPoint[],
@@ -1150,7 +1116,7 @@ function hydrate(
     };
   }
 
-  backfillModelScalars(modelDatasets, models);
+  // 跨模型借值统一由引擎执行，保留原始有效性和来源。
 
   const bundle: ForecastBundle = {
     models: modelDatasets,
@@ -1166,7 +1132,7 @@ function hydrate(
   return {
     bundle,
     resolved,
-    tzOffsetSeconds: payload.tzOffsetSeconds,
+    tzOffsetSeconds: offsetAt(resolved.eventMs, payload.tzName, payload.tzOffsetSeconds),
     tzName: payload.tzName,
     modelLabels: Object.fromEntries(models.map((m) => [m, MODEL_META[m].label])) as Record<ModelId, string>,
     stale: stale?.stale,

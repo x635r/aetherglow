@@ -77,8 +77,8 @@ export async function fetchOzoneColumn(
 
   // NASA POWER 为历史再分析产品，不接受未来 end 参数；将查询上界钳制到当前 UTC 时刻
   const queryEndMs = Math.min(nearMs, Date.now());
-  const dayKey = new Date(queryEndMs).toISOString().slice(0, 10);
-  const cacheKey = `${OZONE_CACHE_PREFIX}${point.lat.toFixed(2)}|${point.lon.toFixed(2)}|${dayKey}`;
+  const hourKey = Math.floor(queryEndMs / 3600000);
+  const cacheKey = `${OZONE_CACHE_PREFIX}${point.lat.toFixed(2)}|${point.lon.toFixed(2)}|${hourKey}`;
 
   if (!force) {
     try {
@@ -109,7 +109,8 @@ export async function fetchOzoneColumn(
 
   // 带 AbortSignal 或强制刷新时不共享 in-flight
   const shared = !signal && !force;
-  const existing = shared ? ozoneInflight.get(cacheKey) : undefined;
+  const requestKey = `${cacheKey}|${nearMs}`;
+  const existing = shared ? ozoneInflight.get(requestKey) : undefined;
   if (existing) return existing;
 
   const task = (async (): Promise<OzoneEstimate | null> => {
@@ -123,11 +124,11 @@ export async function fetchOzoneColumn(
     }
     return v;
   })();
-  if (shared) ozoneInflight.set(cacheKey, task);
+  if (shared) ozoneInflight.set(requestKey, task);
   try {
     return await task;
   } finally {
-    if (shared && ozoneInflight.get(cacheKey) === task) ozoneInflight.delete(cacheKey);
+    if (shared && ozoneInflight.get(requestKey) === task) ozoneInflight.delete(requestKey);
   }
 }
 
