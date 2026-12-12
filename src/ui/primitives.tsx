@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 
-/** 通用卡片：玻璃 + 标题 + 可选的右上角操作区 */
+/** 通用图版卡片：档案纸面 + 衬线标题 + 可选的右上角操作区 */
 export function Panel({
   title,
   subtitle,
@@ -20,19 +20,21 @@ export function Panel({
 }) {
   return (
     <section
-      className={`glass animate-fade-up ${className}`}
+      className={`atlas-plate animate-fade-up ${className}`}
       style={{ animationDelay: `${delay}ms` }}
     >
       {(title || right) && (
-        <header className="flex items-start justify-between gap-3 px-4 pt-3.5 pb-2 sm:px-5 sm:pt-4">
+        <header className="flex items-start justify-between gap-3 border-b border-[#1C1B19]/[0.12] px-4 pt-3.5 pb-2.5 sm:px-5 sm:pt-4">
           <div className="min-w-0">
             {title && <h2 className="bento-title">{title}</h2>}
-            {subtitle && <p className="mt-1 text-[11px] leading-snug text-slate-400/80 break-anywhere">{subtitle}</p>}
+            {subtitle && (
+              <p className="mt-1 text-[12px] leading-snug text-[#46433D] break-anywhere">{subtitle}</p>
+            )}
           </div>
           {right && <div className="shrink-0">{right}</div>}
         </header>
       )}
-      <div className={`px-4 pb-4 sm:px-5 sm:pb-5 ${bodyClass}`}>{children}</div>
+      <div className={`px-4 pt-3.5 pb-4 sm:px-5 sm:pt-4 sm:pb-5 ${bodyClass}`}>{children}</div>
     </section>
   );
 }
@@ -43,7 +45,7 @@ export function Metric({
   value,
   unit,
   hint,
-  accent = '#e8eefb',
+  accent = '#1C1B19',
   size = 'md',
 }: {
   label: string;
@@ -56,25 +58,25 @@ export function Metric({
   const vs = size === 'lg' ? 'text-2xl sm:text-3xl' : size === 'sm' ? 'text-base' : 'text-xl';
   return (
     <div className="min-w-0">
-      <div className="text-[11px] font-medium uppercase tracking-[0.13em] text-slate-400/85">{label}</div>
+      <div className="font-mono text-[11px] font-medium uppercase tracking-[0.12em] text-[#69645B]">{label}</div>
       <div className="mt-1 flex items-baseline gap-1">
         <span className={`num ${vs} font-semibold leading-none`} style={{ color: accent }}>
           {value}
         </span>
-        {unit && <span className="text-[11px] font-medium text-slate-400/90">{unit}</span>}
+        {unit && <span className="text-[11.5px] font-medium text-[#69645B]">{unit}</span>}
       </div>
-      {hint && <div className="mt-1 text-[11px] leading-tight text-slate-400/70 break-anywhere">{hint}</div>}
+      {hint && <div className="mt-1 text-[11.5px] leading-tight text-[#46433D] break-anywhere">{hint}</div>}
     </div>
   );
 }
 
-/** 水平进度条（可带峰值标记） */
+/** 水平进度条（可带峰值标记，防除零） */
 export function Bar({
   value,
   max = 1,
-  color = '#ffb340',
+  color = '#B23A1A',
   height = 6,
-  track = 'rgba(255,255,255,0.09)',
+  track = '#E5DED0',
   markers = [],
   glow = false,
 }: {
@@ -86,29 +88,32 @@ export function Bar({
   markers?: Array<{ at: number; color: string; label?: string }>;
   glow?: boolean;
 }) {
-  const pct = Math.max(0, Math.min(1, value / max)) * 100;
+  const ratio = max > 0 && Number.isFinite(value) ? value / max : 0;
+  const pct = Math.max(0, Math.min(1, ratio)) * 100;
   return (
     <div className="relative w-full" style={{ height }}>
-      <div className="absolute inset-0 overflow-hidden rounded-full" style={{ background: track }}>
+      <div
+        className="absolute inset-0 overflow-hidden rounded-[1px] border border-[#1C1B19]/[0.12]"
+        style={{ background: track }}
+      >
         <div
-          className="h-full rounded-full transition-[width] duration-500 ease-out"
+          className="h-full rounded-[1px] transition-[width] duration-500 ease-out"
           style={{
             width: `${pct}%`,
-            background: `linear-gradient(90deg, ${color}88, ${color})`,
-            boxShadow: glow ? `0 0 12px ${color}99` : undefined,
+            background: color,
+            boxShadow: glow ? `0 0 0 1px ${color}44` : undefined,
           }}
         />
       </div>
       {markers.map((m, i) => (
         <div
           key={i}
-          className="absolute top-1/2 -translate-y-1/2 rounded-full"
+          className="absolute top-1/2 -translate-y-1/2"
           style={{
-            left: `${Math.max(0, Math.min(1, m.at)) * 100}%`,
+            left: `${Math.max(0, Math.min(1, Number.isFinite(m.at) ? m.at : 0)) * 100}%`,
             width: 2,
             height: height + 6,
             background: m.color,
-            boxShadow: `0 0 6px ${m.color}`,
           }}
           title={m.label}
         />
@@ -120,19 +125,19 @@ export function Bar({
 /** 单点状态灯 */
 export function Dot({ color, pulse = false }: { color: string; pulse?: boolean }) {
   return (
-    <span className="relative inline-flex h-1.5 w-1.5 shrink-0">
+    <span className="relative inline-flex h-2 w-2 shrink-0">
       {pulse && (
         <span
-          className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-60"
+          className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-55"
           style={{ background: color }}
         />
       )}
-      <span className="relative inline-flex h-1.5 w-1.5 rounded-full" style={{ background: color }} />
+      <span className="relative inline-flex h-2 w-2 rounded-full" style={{ background: color }} />
     </span>
   );
 }
 
-/** 数字滚动（轻量，避免依赖库）。对 rAF 被节流/中断做兜底，永远收敛到目标值。 */
+/** 数字滚动（轻量，避免依赖库）。对 rAF 被节流/中断、reduced-motion 与非有限值做兜底。 */
 export function AnimatedNumber({
   value,
   digits = 2,
@@ -142,16 +147,23 @@ export function AnimatedNumber({
   digits?: number;
   className?: string;
 }) {
-  const [display, setDisplay] = useState(value);
-  // 以「当前实际显示值」为动画起点，而不是可能过期的 ref
-  const shownRef = useRef(value);
+  const valid = Number.isFinite(value);
+  const [display, setDisplay] = useState(valid ? value : 0);
+  const shownRef = useRef(valid ? value : 0);
   const rafRef = useRef(0);
   const timerRef = useRef<ReturnType<typeof setTimeout>>();
 
   useEffect(() => {
-    const from = shownRef.current;
+    if (!Number.isFinite(value)) return;
+    const from = Number.isFinite(shownRef.current) ? shownRef.current : value;
     const to = value;
-    if (Math.abs(to - from) < 1e-9) {
+    const reducedMotion =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+
+    if (reducedMotion || Math.abs(to - from) < 1e-9) {
+      cancelAnimationFrame(rafRef.current);
+      if (timerRef.current) clearTimeout(timerRef.current);
       setDisplay(to);
       shownRef.current = to;
       return;
@@ -173,7 +185,6 @@ export function AnimatedNumber({
     };
     rafRef.current = requestAnimationFrame(tick);
 
-    // 兜底：rAF 在后台标签页会被节流甚至暂停，届时直接落定最终值
     timerRef.current = setTimeout(() => {
       cancelAnimationFrame(rafRef.current);
       shownRef.current = to;
@@ -186,13 +197,9 @@ export function AnimatedNumber({
     };
   }, [value]);
 
-  useEffect(
-    () => () => {
-      cancelAnimationFrame(rafRef.current);
-      if (timerRef.current) clearTimeout(timerRef.current);
-    },
-    [],
-  );
+  if (!valid || !Number.isFinite(display)) {
+    return <span className={className}>—</span>;
+  }
 
   return <span className={className}>{display.toFixed(digits)}</span>;
 }
@@ -215,7 +222,7 @@ export function Segmented<T extends string>({
     <div
       role="group"
       aria-label={ariaLabel}
-      className="inline-flex rounded-xl border border-white/10 bg-white/[0.035] p-0.5"
+      className="observatory-segmented inline-flex rounded-[2px] border border-[#1C1B19]/25 bg-[#EDE7DC] p-0.5"
     >
       {options.map((o) => {
         const active = o.value === value;
@@ -226,12 +233,12 @@ export function Segmented<T extends string>({
             onClick={() => onChange(o.value)}
             aria-pressed={active}
             title={o.hint}
-            className={`relative rounded-[9px] font-medium transition-all duration-200 ${
-              size === 'sm' ? 'px-2.5 py-1 text-[11px]' : 'px-3.5 py-1.5 text-xs'
+            className={`relative rounded-[1px] font-medium transition-colors duration-150 ${
+              size === 'sm' ? 'px-3 py-1 text-[11.5px]' : 'px-3.5 py-1.5 text-[12.5px]'
             } ${
               active
-                ? 'bg-gradient-to-br from-amber-300 to-orange-500 text-[#17120a] shadow-[0_4px_16px_-6px_rgba(255,170,60,0.9)]'
-                : 'text-slate-400 hover:text-slate-100'
+                ? 'bg-[#1C1B19] text-[#FAF7F1]'
+                : 'text-[#46433D] hover:text-[#1C1B19]'
             }`}
           >
             {o.label}
@@ -243,24 +250,7 @@ export function Segmented<T extends string>({
 }
 
 /**
- * 带 tooltip 的信息点。
- *
- * **默认向下展开**（P1 修复）：卡片头部的 ? 图标离卡片上边缘只有 14px，
- * 向上弹出的气泡必然被裁掉。改成向下后气泡落在卡片内部，
- * 不再依赖任何祖先的 overflow 设置。
- *
- * `align` 控制**水平**展开方向，必须按图标在卡片里的位置选：
- *   · `right`（默认）从图标向右延伸 —— 适合卡片右侧的 ? 图标
- *   · `left`  从图标向左延伸 —— 适合卡片**左边缘**的标题旁（如 HeroScore
- *     的「鲜艳度指数」距左边界仅 85px，向右展开 224px 会溢出 139px）
- *   · `center` 以图标为中心
- *
- * 第四轮 NEW-04：上一版只有一个 `right-0` 默认值，把它当成通用方向，
- * 于是 HeroScore 左上角的说明框被切掉左半截。方向必须由调用点声明 ——
- * 组件拿不到父容器的实际边界，靠猜只会在另一个方向再错一次。
- *
- * 同时保留 `tabIndex` 与 `group-focus-within`：上一版只响应 hover，
- * 键盘 Tab 与移动端触屏都无法触发。
+ * 带 tooltip 的信息点（原生 button + ARIA tooltip + Escape 关闭 + 移动端防溢出）。
  */
 export function InfoTip({
   text,
@@ -269,22 +259,94 @@ export function InfoTip({
   text: string;
   align?: 'left' | 'center' | 'right';
 }) {
+  const tipId = useId();
+  const [open, setOpen] = useState(false);
+  const [shiftX, setShiftX] = useState(0);
+  const shiftXRef = useRef(0);
+  const wrapRef = useRef<HTMLSpanElement>(null);
+  const tipRef = useRef<HTMLSpanElement>(null);
+
+  const clampTooltip = useCallback(() => {
+    const tip = tipRef.current;
+    if (!tip || typeof window === 'undefined') return;
+    const pad = 16;
+    const rect = tip.getBoundingClientRect();
+    const baseLeft = rect.left - shiftXRef.current;
+    const baseRight = rect.right - shiftXRef.current;
+    let delta = 0;
+    if (baseLeft < pad) {
+      delta = pad - baseLeft;
+    } else if (baseRight > window.innerWidth - pad) {
+      delta = window.innerWidth - pad - baseRight;
+    }
+    if (Math.abs(delta - shiftXRef.current) > 0.5) {
+      shiftXRef.current = delta;
+      setShiftX(delta);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    clampTooltip();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onResize = () => clampTooltip();
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [open, clampTooltip]);
+
   const pos =
     align === 'right'
       ? 'right-0 top-full mt-2'
       : align === 'left'
         ? 'left-0 top-full mt-2'
         : 'left-1/2 top-full mt-2 -translate-x-1/2';
+
   return (
     <span
-      tabIndex={0}
-      className="group/tip relative inline-flex cursor-help align-middle focus:outline-none"
+      ref={wrapRef}
+      className="group/tip relative inline-flex align-middle"
+      onMouseEnter={clampTooltip}
+      onFocus={clampTooltip}
     >
-      <span className="grid h-3.5 w-3.5 place-items-center rounded-full border border-white/20 text-[11px] font-bold leading-none text-slate-400 transition-colors group-hover/tip:border-amber-300/60 group-hover/tip:text-amber-300 group-focus-within/tip:border-amber-300/60 group-focus-within/tip:text-amber-300">
+      <button
+        type="button"
+        aria-label="指标说明"
+        aria-describedby={tipId}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            setOpen(false);
+            e.currentTarget.blur();
+          }
+        }}
+        className="relative grid h-5 w-5 cursor-help place-items-center rounded-full border border-[#1C1B19]/35 bg-[#FAF7F1] font-mono text-[11px] font-bold leading-none text-[#46433D] transition-colors before:absolute before:-inset-1.5 before:content-[''] hover:border-[#B23A1A] hover:text-[#B23A1A] focus-visible:border-[#B23A1A] focus-visible:text-[#B23A1A]"
+      >
         ?
-      </span>
+      </button>
       <span
-        className={`pointer-events-none absolute z-50 w-56 rounded-xl border border-white/15 bg-[#0b1120]/98 p-2.5 text-[11px] font-normal normal-case tracking-normal leading-relaxed text-slate-200 opacity-0 shadow-2xl backdrop-blur-xl transition-opacity duration-150 group-hover/tip:opacity-100 group-focus-within/tip:opacity-100 ${pos}`}
+        ref={tipRef}
+        id={tipId}
+        role="tooltip"
+        style={shiftX !== 0 ? { translate: `${shiftX}px 0` } : undefined}
+        className={`pointer-events-none absolute z-50 w-60 max-w-[calc(100vw-32px)] rounded-[2px] border border-[#1C1B19] bg-[#FAF7F1] p-2.5 text-left text-[11.5px] font-normal normal-case tracking-normal leading-relaxed text-[#1C1B19] shadow-[0_8px_24px_rgba(28,27,25,0.14)] transition-opacity duration-150 ${pos} ${
+          open
+            ? 'opacity-100'
+            : 'opacity-0 group-hover/tip:opacity-100 group-focus-within/tip:opacity-100'
+        }`}
       >
         {text}
       </span>
@@ -293,5 +355,5 @@ export function InfoTip({
 }
 
 export function Skeleton({ className = '' }: { className?: string }) {
-  return <div className={`skeleton-sweep rounded-lg bg-white/[0.055] ${className}`} />;
+  return <div className={`skeleton-sweep rounded-[2px] bg-[#E5DED0] ${className}`} />;
 }

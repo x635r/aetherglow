@@ -3,15 +3,14 @@
  * ---------------------------------------------------------------------------
  *  · 单次请求合并 6 个光路采样点 × 多模型（Open-Meteo 支持逗号批量坐标）
  *  · 三期数据源：forecast / air-quality / elevation
- *  · localStorage TTL 缓存 + 内存级 in-flight 去重 + 429 指数退避
+ *  · localStorage TTL 缓存 + 内存级 in-flight 去重 + 429 指数退避 + 超时控制
  *
  * 注意：ECMWF (ecmwf_ifs025) 不提供 visibility，此时 engine 会由 AOD 反演兜底。
  */
 
-import { clamp, sunEvent, sunPosition } from '../engine/astro';
+import { clamp, sunEvent, sunPosition, destinationPoint } from '../engine/astro';
 import { LEVEL_KEYS, PRESSURE_LEVELS, RING_KM } from '../engine/constants';
 import type { LevelKey } from '../engine/constants';
-import { destinationPoint } from '../engine/astro';
 import type {
   AerosolSample,
   ForecastBundle,
@@ -27,9 +26,9 @@ import type {
 import { generateLightPathGrid } from '../engine/SunsetPhysicsEngine';
 
 export const MODEL_META: Record<ModelId, { api: string; label: string; short: string; color: string }> = {
-  ecmwf: { api: 'ecmwf_ifs025', label: 'ECMWF IFS 0.25°', short: 'ECMWF', color: '#38e8d0' },
-  gfs: { api: 'gfs_seamless', label: 'NOAA GFS Seamless', short: 'GFS', color: '#ffb340' },
-  icon: { api: 'icon_seamless', label: 'DWD ICON Seamless', short: 'ICON', color: '#a855f7' },
+  ecmwf: { api: 'ecmwf_ifs025', label: 'ECMWF IFS 0.25°', short: 'ECMWF', color: '#236B5E' },
+  gfs: { api: 'gfs_seamless', label: 'NOAA GFS Seamless', short: 'GFS', color: '#B23A1A' },
+  icon: { api: 'icon_seamless', label: 'DWD ICON Seamless', short: 'ICON', color: '#274472' },
 };
 
 /**
@@ -44,6 +43,7 @@ export const MODEL_ALL: ModelId[] = ['ecmwf', 'gfs', 'icon'];
 const FORECAST_BASE = 'https://api.open-meteo.com/v1/forecast';
 const AIR_BASE = 'https://air-quality-api.open-meteo.com/v1/air-quality';
 const ELEV_BASE = 'https://api.open-meteo.com/v1/elevation';
+const FETCH_TIMEOUT_MS = 15_000;
 
 /**
  * 请求变量清单。
@@ -51,15 +51,6 @@ const ELEV_BASE = 'https://api.open-meteo.com/v1/elevation';
  * 每一项都经过实测确认「真的返回数据」——Open-Meteo 会接受很多参数名但恒返回 null
  * （例如 `cloud_base` / `cloud_top` / `cloud_optical_depth` 全部是空壳，
  *  虽然 200 通过但 48/48 全是 null）。下面这些是逐个验证过非空率的。
- *
- * 关键增益（2026-11 补充）：
- *  · `relative_humidity_XXXhPa` —— **气压层湿度**，用于云相态判别。
- *    实测 925hPa 97%、700hPa 83%、300hPa 80%，是真实数据。
- *    「冰云是画布、水云是灰幕」这条领域共识终于有了数据支撑。
- *  · `direct_radiation` / `diffuse_radiation` —— 地面辐射分量，
- *    用来替代此前纯经验公式的 `diffuseWeight`。
- *  · `freezing_level_height` / `boundary_layer_height` —— 零度层与边界层高度。
- *  · `temperature_XXXhPa` —— 原本就请求了但被 `interpolateHourly` 丢弃，现已接回。
  */
 const HOURLY_VARS = [
   ...PRESSURE_LEVELS.map((l) => `cloud_cover_${l.hpa}hPa`),
@@ -82,22 +73,11 @@ const HOURLY_VARS = [
   'diffuse_radiation',
   'total_column_integrated_water_vapour',
   // ── 2026-11 算法升级：云光学厚度反演所需 ──
-  //
-  // `terrestrial_radiation` = **大气顶**短波辐照（按太阳位置算，不含
-  // 云/气溶胶）。与地面 `shortwave_radiation` 相除就是整层短波透射率，
-  // 这是**唯一**能免费拿到真实云光学厚度（COT）的途径 ——
-  // 而 COT 正是本引擎此前最大的数据缺口（只能靠气候态 LWP 猜）。
   'shortwave_radiation',
   'terrestrial_radiation',
   // 深对流识别：CAPE 高 + 强降水 = 积雨云黑幕，不该当画布
   'cape',
-  // ── 高空风场：用于云量的风场启发时间平移修正（峰值时刻与云洞位置的相位修正）──
-  //
-  // **只要 500hPa 一层**。实测确认：平流插值只消费 `windSpeed500` /
-  // `windDir500`（它最代表"画布层"的输运）；700hPa 偏局地湍流、
-  // 300hPa 太快且多位于卷云之上，两者的 wind 变量请求了但代码里
-  // 从未读取 —— 每多一个变量，单次查询多 0.102 × 地点数 单位。
-  // 删掉 4 个变量 = 单次查询省 4 × 0.102 × 6 环 × 3 模型 ≈ 7.3 单位。
+  // ── 高空风场：用于云量的风场启发时间平移修正 ──
   'wind_speed_500hPa',
   'wind_direction_500hPa',
 ];
@@ -105,27 +85,92 @@ const HOURLY_VARS = [
 const AIR_VARS = ['aerosol_optical_depth', 'dust', 'pm2_5', 'pm10', 'relative_humidity_2m'];
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 通用 fetch：429 / 5xx 退避 + 去重
+// 通用 fetch：429 / 5xx 退避 + 超时 + 去重
 // ═══════════════════════════════════════════════════════════════════════════
 
 const inflight = new Map<string, Promise<unknown>>();
 
 /**
+ * 显式判空的数字响应头读取，避免浏览器 CORS 环境下 `Number(null) === 0` 误判。
+ */
+export function readHeaderNum(headers: Headers, name: string): number | null {
+  const raw = headers.get(name);
+  if (raw == null || raw.trim() === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * 解析 `Retry-After` 头：兼容秒数与 HTTP-date 格式。
+ */
+function parseRetryAfterMs(headers: Headers): number {
+  const raw = headers.get('retry-after');
+  if (raw == null || raw.trim() === '') return 0;
+  const sec = Number(raw);
+  if (Number.isFinite(sec) && sec > 0) return sec * 1000;
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) return Math.max(0, dateMs - Date.now());
+  return 0;
+}
+
+/**
+ * 支持 AbortSignal 的退避等待。
+ */
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * 带超时的 fetch（兼容 Node 18 与浏览器）。
+ * 始终使用本地 `AbortController` 实施超时中止（若调用方传入外部 `signal` 则一并转发），
+ * 确保超时后立即中止底层 HTTP 连接而不泄漏。
+ */
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<Response> {
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  const ac = new AbortController();
+  let timedOut = false;
+  const onAbort = () => ac.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ac.abort();
+  }, timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ac.signal });
+  } catch (err) {
+    if (timedOut && !signal?.aborted) {
+      throw new Error(`请求超时（>${Math.round(timeoutMs / 1000)}s）`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+/**
  * 额度耗尽错误。
  *
- * **为什么要专门的类**：上一版把 429 一律塞进 `RateLimitError`
- * （`retryAfterMs` 来自 `Retry-After` 头），而界面直接 `message` 透传，
- * 于是用户看到的是裸的毫秒数：
- *
- *     气象场请求失败：Rate limited, retry after 1172000ms
- *
- * 1172000ms 对用户毫无意义 —— 它既没说"是什么额度"、也没说"多少分钟"、
- * 更没说"能做什么"。而且 `RateLimitError` 会被 `fetchJson` 自动重试
- * （`attempt < 3`），在额度耗尽时**白撞 3 次**，每次都在扩大问题。
- *
- * 现在把两种 429 分开：
- *  · `QuotaExhaustedError` —— 小时/日额度打满。**绝不重试**（额度是窗口级
- *    的，分钟内重试必然还是 429），携带 `resetAtMs` 供 UI 显示倒计时
+ * 将两种 429 分开：
+ *  · `QuotaExhaustedError` —— 小时/日额度打满。**绝不重试**，携带 `resetAtMs` 供 UI 显示倒计时
  *  · `RateLimitError` —— 瞬时突发限流（分钟窗口）。可以短退避重试
  */
 export class QuotaExhaustedError extends Error {
@@ -157,30 +202,39 @@ class RateLimitError extends Error {
 /**
  * 解析 429 响应，区分「额度耗尽」与「瞬时限流」。
  *
- * 判据（实测 Open-Meteo 行为）：
- *  · `X-RateLimit-Remaining: 0` 且 `X-RateLimit-Window` ≥ 60
- *    → 是整个窗口的额度用完了，重试无用
- *  · 有 `Retry-After` 但 remaining 不为 0 → 突发限流，可短退避
+ * 判据：
+ *  · `X-RateLimit-Remaining: 0` 且 `X-RateLimit-Window` ≥ 60 → 窗口额度用尽
+ *  · 响应体包含 "Hourly API request limit exceeded" / "Daily API request limit exceeded" → 额度用尽
+ *  · CORS 未暴露 `remaining` 且 `retryAfterMs >= 60_000` → 视为长窗口额度用尽
+ *  · 其余情况 → 突发限流，可短退避
  */
-function classify429(res: Response, attempt: number): Error {
-  const resetSec = Number(res.headers.get('x-ratelimit-reset'));
-  const remaining = Number(res.headers.get('x-ratelimit-remaining'));
-  const windowSec = Number(res.headers.get('x-ratelimit-window'));
-  const retryAfterSec = Number(res.headers.get('retry-after'));
+function classify429(res: Response, attempt: number, bodyText = ''): Error {
+  const resetSec = readHeaderNum(res.headers, 'x-ratelimit-reset');
+  const remaining = readHeaderNum(res.headers, 'x-ratelimit-remaining');
+  const windowSec = readHeaderNum(res.headers, 'x-ratelimit-window');
+  const retryAfterHeaderMs = parseRetryAfterMs(res.headers);
 
-  const resetAtMs = Number.isFinite(resetSec) && resetSec > 1e9 ? resetSec * 1000 : 0;
+  let resetAtMs =
+    resetSec != null && resetSec > 1e9 ? (resetSec > 1e12 ? resetSec : resetSec * 1000) : 0;
   const retryAfterMs =
-    Number.isFinite(retryAfterSec) && retryAfterSec > 0
-      ? retryAfterSec * 1000
+    retryAfterHeaderMs > 0
+      ? retryAfterHeaderMs
       : resetAtMs > Date.now()
         ? resetAtMs - Date.now()
         : 0;
 
+  const bodyIndicatesQuota = /Hourly API request limit exceeded|Daily API request limit exceeded/i.test(bodyText);
   const exhausted =
-    Number.isFinite(remaining) && remaining <= 0 &&
-    Number.isFinite(windowSec) && windowSec >= 60;
+    bodyIndicatesQuota ||
+    (remaining != null && remaining <= 0 && windowSec != null && windowSec >= 60) ||
+    (remaining === null && retryAfterMs >= 60_000);
 
-  if (exhausted) return new QuotaExhaustedError(resetAtMs, retryAfterMs);
+  if (exhausted) {
+    if (resetAtMs === 0 && retryAfterMs > 0) {
+      resetAtMs = Date.now() + retryAfterMs;
+    }
+    return new QuotaExhaustedError(resetAtMs, retryAfterMs);
+  }
   return new RateLimitError(retryAfterMs > 0 ? retryAfterMs : 2500 * Math.pow(2, attempt));
 }
 
@@ -192,38 +246,46 @@ export async function fetchJson<T>(url: string, attempt = 0, signal?: AbortSigna
   if (existing) return existing as Promise<T>;
 
   const task = (async (): Promise<T> => {
-    const res = await fetch(url, { headers: { Accept: 'application/json' }, signal });
-    if (res.status === 429) {
-      throw classify429(res, attempt);
+    for (let cur = attempt; ; cur++) {
+      try {
+        const res = await fetchWithTimeout(
+          url,
+          { headers: { Accept: 'application/json' } },
+          FETCH_TIMEOUT_MS,
+          signal,
+        );
+        if (res.status === 429) {
+          const body = await res.text().catch(() => '');
+          throw classify429(res, cur, body);
+        }
+        if (!res.ok) {
+          const body = await res.text().catch(() => '');
+          throw new Error(`HTTP ${res.status} ${res.statusText} — ${body.slice(0, 180)}`);
+        }
+        return (await res.json()) as T;
+      } catch (err) {
+        if (signal?.aborted || (err as Error)?.name === 'AbortError') {
+          throw err;
+        }
+        // **额度耗尽绝不重试**
+        const retryable =
+          (err instanceof RateLimitError || /HTTP 5\d\d/.test(String(err))) &&
+          !(err instanceof QuotaExhaustedError);
+        if (cur < 3 && retryable) {
+          const wait = err instanceof RateLimitError ? err.retryAfterMs : 800 * Math.pow(2, cur);
+          await sleepWithSignal(Math.min(wait, 8000), signal);
+          continue;
+        }
+        throw err;
+      }
     }
-    if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      throw new Error(`HTTP ${res.status} ${res.statusText} — ${body.slice(0, 180)}`);
-    }
-    return (await res.json()) as T;
   })();
 
   if (shared) inflight.set(url, task);
-  const clearShared = () => {
-    if (shared && inflight.get(url) === task) inflight.delete(url);
-  };
   try {
     return await task;
-  } catch (err) {
-    // **额度耗尽绝不重试**：窗口级额度在分钟内不会恢复，重试只会
-    // 把一个失败变成 3 个失败（并且用户的 429 计数更难看）。
-    const retryable =
-      (err instanceof RateLimitError || /HTTP 5\d\d/.test(String(err))) &&
-      !(err instanceof QuotaExhaustedError);
-    if (attempt < 3 && retryable) {
-      const wait = err instanceof RateLimitError ? err.retryAfterMs : 800 * Math.pow(2, attempt);
-      await new Promise((r) => setTimeout(r, Math.min(wait, 8000)));
-      clearShared();
-      return fetchJson<T>(url, attempt + 1, signal);
-    }
-    throw err;
   } finally {
-    clearShared();
+    if (shared && inflight.get(url) === task) inflight.delete(url);
   }
 }
 
@@ -234,23 +296,12 @@ export async function fetchJson<T>(url: string, attempt = 0, signal?: AbortSigna
 const CACHE_PREFIX = 'aetherglow:v4:';
 const CACHE_TTL_LIVE_MS = 18 * 60 * 1000; // 实时预报
 const CACHE_TTL_PAST_MS = 6 * 3600 * 1000;
+const CACHE_DEGRADED_TTL_MS = 2 * 60 * 1000; // 气溶胶或地形缺失时的短 TTL
 /**
- * **过期缓存的保留上限**。
- *
- * 上一版 `cacheGet` 一过 TTL 就 `removeItem` 并返回 null —— 这看起来"干净"，
- * 但代价极大：18 分钟一过缓存就被删掉，此时若碰上 429（额度耗尽 / 网络故障），
- * `loadForecastBundle` 抛错、`store` 置 error、`prediction` 留在旧值但
- * `status==='error'` 使整页卡片卸载 —— 用户从"有一份 20 分钟前的预报"
- * 退化成"完全空白"。
- *
- * 现在的策略：**过期不等于不可用**。
+ * 过期缓存的保留上限：
  *  · 新鲜（< ttl）      → 直接用，`stale: false`
- *  · 过期但 < 24h       → 仍然返回，标注 `stale: true` + 数据年龄，
- *                          由上层决定是"先展示再后台刷新"还是"仅在网络失败时用"
- *  · 超过 24h           → 真的删掉（隔了一天的日落预报没有参考价值）
- *
- * 24h 的取法：天气预报本身 6 小时才更新一次，"一天前的同一时刻预报"
- * 与今天的实际天气相关性已很低，再留着会误导。
+ *  · 过期但 < 24h       → 仍然返回，标注 `stale: true` + 数据年龄
+ *  · 超过 24h           → 删除
  */
 const CACHE_MAX_STALE_MS = 24 * 3600 * 1000;
 
@@ -260,10 +311,7 @@ interface CacheEntry<T> {
 }
 
 /**
- * 读取缓存。**过期条目不再立即删除**，而是通过 `stale` 标记上报，
- * 让调用方在网络失败时仍能拿到"稍旧但可用"的数据。
- *
- * @returns 命中时返回值和新鲜度；未命中返回 null
+ * 读取缓存。过期条目在 24h 内保留，通过 `stale` 标记上报。
  */
 function cacheGetEntry<T>(
   key: string,
@@ -275,7 +323,6 @@ function cacheGetEntry<T>(
     const parsed = JSON.parse(raw) as CacheEntry<T>;
     if (!parsed || typeof parsed.t !== 'number') return null;
     const ageMs = Date.now() - parsed.t;
-    // 超过保留上限：真的删掉
     if (ageMs > CACHE_MAX_STALE_MS) {
       localStorage.removeItem(CACHE_PREFIX + key);
       return null;
@@ -286,22 +333,43 @@ function cacheGetEntry<T>(
   }
 }
 
-function cacheGet<T>(key: string, ttl: number): T | null {
-  const e = cacheGetEntry<T>(key, ttl);
-  // 只返回**新鲜**的条目 —— 保持原有 `cacheGet` 语义不变，
-  // 需要过期数据的调用方走 `cacheGetEntry`。
-  return e && !e.stale ? e.value : null;
+/**
+ * 统一按时间戳 `t` 升序 LRU 驱逐所有 `aetherglow:*` 缓存键。
+ */
+function evictOldestCaches(keepFullKey?: string): void {
+  const entries: Array<{ key: string; t: number }> = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (!k || !k.startsWith('aetherglow:') || k === keepFullKey) continue;
+    let t = 0;
+    try {
+      const raw = localStorage.getItem(k);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { t?: unknown };
+        if (typeof parsed?.t === 'number' && Number.isFinite(parsed.t)) t = parsed.t;
+      }
+    } catch {
+      t = 0;
+    }
+    entries.push({ key: k, t });
+  }
+  entries.sort((a, b) => a.t - b.t);
+  const removeCount = Math.max(1, Math.ceil(entries.length / 2));
+  for (let i = 0; i < removeCount && i < entries.length; i++) {
+    localStorage.removeItem(entries[i].key);
+  }
 }
 
-function cacheSet<T>(key: string, value: T): void {
+function cacheSet<T>(key: string, value: T, timestamp = Date.now()): void {
+  const fullKey = CACHE_PREFIX + key;
+  const serialized = JSON.stringify({ t: timestamp, v: value });
   try {
-    localStorage.setItem(CACHE_PREFIX + key, JSON.stringify({ t: Date.now(), v: value }));
+    localStorage.setItem(fullKey, serialized);
   } catch {
-    // 配额溢出：清理旧条目
+    // 配额溢出：按时间戳升序 LRU 清理所有 aetherglow:* 键
     try {
-      const keys = Object.keys(localStorage).filter((k) => k.startsWith(CACHE_PREFIX));
-      keys.slice(0, Math.ceil(keys.length / 2)).forEach((k) => localStorage.removeItem(k));
-      localStorage.setItem(CACHE_PREFIX + key, JSON.stringify({ t: Date.now(), v: value }));
+      evictOldestCaches(fullKey);
+      localStorage.setItem(fullKey, serialized);
     } catch {
       /* 无缓存也能跑 */
     }
@@ -320,7 +388,15 @@ function localIsoToUtcMs(iso: string, offsetSeconds: number): number {
   return Date.UTC(+y, +mo - 1, +d, +hh, +mm) - offsetSeconds * 1000;
 }
 
-/** 由日期串与经度估算时区偏移（仅用于选择 API 的 start_date） */
+/** 解析 Open-Meteo 时间戳：优先 unixtime（UTC epoch 秒 × 1000，消除 DST 漂移），兼容 ISO 串 */
+function parseApiTimeMs(raw: number | string, offsetSeconds: number): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw * 1000 : Number.NaN;
+  }
+  return localIsoToUtcMs(raw, offsetSeconds);
+}
+
+/** 由经度估算时区偏移（在拿到 API 真实 `utc_offset_seconds` 前的初始估算） */
 export function estimateOffsetSeconds(lon: number): number {
   return Math.round(lon / 15) * 3600;
 }
@@ -333,8 +409,7 @@ export interface ResolvedEvent {
   localDayStartUtcMs: number;
   /**
    * 该本地日是否真的存在这个事件。
-   * false = 极夜 / 极昼，eventMs 只是兜底值（太阳可能深在地平线下 20°+），
-   * UI 必须明确告知「本日无日落」，而不是给出一个"无烧"的假预报。
+   * false = 极夜 / 极昼，eventMs 只是兜底值。
    */
   exists: boolean;
 }
@@ -342,21 +417,21 @@ export interface ResolvedEvent {
 /**
  * 在本地日期 dateISO 上解析日出/日落时刻（纯天文，不需网络）。
  *
- * **上一版的严重 bug**：扫描起点取 `localMidnightUtc − 12h`，然后返回遇到的
- * 第一个日落 —— 那是**前一天的日落**。日落查询因此整体偏移约 −24 小时，
- * 而日出恰好正确（因为"前一天正午"之后的第一个日出就是当天的日出）。
- * 更糟的是它和 API 的时间窗错位：请求 11-01 的数据，事件却在 10-31，
- * `samplePiecewise` 对越界值返回序列首元素，于是所有气象量都被钳到
- * 「当天凌晨 0 点」—— 晚霞预报实际是"前一天的日落 + 当天凌晨的云"。
- *
- * 正确做法：从**本地午夜零点**开始向前扫，取第一个落在本地日期内的事件。
- *
- * @param point   观测点
- * @param dateISO 本地日期 YYYY-MM-DD
- * @param mode    sunrise | sunset
+ * @param point           观测点
+ * @param dateISO         本地日期 YYYY-MM-DD
+ * @param mode            sunrise | sunset
+ * @param tzOffsetSeconds 可选真实时区偏移（秒）；省略时按经度估算
  */
-export function resolveEvent(point: GeoPoint, dateISO: string, mode: 'sunrise' | 'sunset'): ResolvedEvent {
-  const offset = estimateOffsetSeconds(point.lon);
+export function resolveEvent(
+  point: GeoPoint,
+  dateISO: string,
+  mode: 'sunrise' | 'sunset',
+  tzOffsetSeconds?: number,
+): ResolvedEvent {
+  const offset =
+    typeof tzOffsetSeconds === 'number' && Number.isFinite(tzOffsetSeconds)
+      ? tzOffsetSeconds
+      : estimateOffsetSeconds(point.lon);
   const [y, mo, d] = dateISO.split('-').map(Number);
   const localMidnightUtc = Date.UTC(y, mo - 1, d, 0, 0) - offset * 1000;
 
@@ -369,20 +444,9 @@ export function resolveEvent(point: GeoPoint, dateISO: string, mode: 'sunrise' |
     new Date(ms + offset * 1000).toISOString().slice(0, 10);
 
   const onDay = candidates.find((ms) => localDateOf(ms) === dateISO);
-  // 极昼/极夜兜底：没有符合日期的事件时，取窗口内**离目标本地正午最近**的那个。
-  //
-  // 上一版写的是
-  //     |localDateOf(ms).localeCompare(dateISO)| < |localDateOf(best).localeCompare(dateISO)|
-  // `localeCompare` 只返回 −1/0/1，取绝对值后恒为 1（相等时为 0），
-  // 于是比较退化成"只在完全相等时才换"，`reduce` 实际上永远选第一个候选 ——
-  // 极夜下可能选到一个比正确时刻早 12 小时以上的事件。
-  //
-  // 正确做法：比较**时间距离**，而不是字符串比较的结果。
   const dayStartMs = localMidnightUtc;
   const dayEndMs = localMidnightUtc + 24 * 3600 * 1000;
   const localNoonUtc = (dayStartMs + dayEndMs) / 2;
-  // `exists` 必须如实上报：极夜时应为 false，UI 靠它显示极夜横幅，
-  // 而不是把"太阳在地平线下 23°"当成一次正常日落报"无烧"。
   const exists = onDay !== undefined;
   const eventMs =
     onDay ??
@@ -411,7 +475,7 @@ function sunEventsInWindow(
     const ev = sunEvent(t, lat, lon, mode);
     if (ev === null) break;
     out.push(ev);
-    t = ev + 3 * 3600 * 1000; // 跳到本次事件之后，避免重复命中
+    t = ev + 3 * 3600 * 1000;
   }
   return out;
 }
@@ -421,8 +485,8 @@ function sunEventsInWindow(
 // ═══════════════════════════════════════════════════════════════════════════
 
 interface OmHourly {
-  time: string[];
-  [key: string]: Array<number | null> | string[];
+  time: Array<number | string>;
+  [key: string]: Array<number | null> | Array<number | string>;
 }
 
 interface OmPointResponse {
@@ -445,43 +509,33 @@ function keyFor(varName: string, model: ModelId): string {
   return `${varName}_${MODEL_META[model].api}`;
 }
 
-/** 取某变量序列（带模型后缀），缺失返回全 null 数组 */
-function series(hourly: OmHourly, varName: string, model: ModelId): Array<number | null> {
+/** 取某变量序列（带模型后缀），缺失返回 null 以便在循环外预提取，避免冗余分配 */
+function seriesOrNull(hourly: OmHourly, varName: string, model: ModelId): Array<number | null> | null {
   const k = keyFor(varName, model);
   const arr = hourly[k] ?? hourly[varName];
   if (!Array.isArray(arr) || typeof arr[0] === 'string') {
-    return hourly.time.map(() => null);
+    return null;
   }
   return arr as Array<number | null>;
 }
 
+/** 合法位势高度范围：允许 1000hPa 在低压系统下取负值（如 -50m MSL） */
+function isValidGph(v: number | null): v is number {
+  return v != null && v > -500 && v < 30000;
+}
+
 /**
- * 位势高度缺测 → 由地面气压反演 MSL 高度。
- *
- * **上一版公式用错了**：`z = 44330·(1 − (p/p0)^0.1903)` 给出的是**离地高度 (AGL)**，
- * 而调用方要的是 MSL。且 `p0` 被 clamp 到 ≥850，于是拉萨（地面 650hPa）
- * 的 500hPa 算出 4258m、400hPa 算出 5924m —— 真实 MSL 约 5500 / 7200m，
- * 凭空下移了一千多米，位势高度一旦缺测就会把黄金层判到错误高度。
- *
- * 正确做法：用**标准大气压高公式**从海平面气压出发，
- *     z = 44330·(1 − (p / 1013.25)^0.1903)
- * 这本来就是 MSL（标准大气以海平面为基准）。
- * 现实大气与标准大气有偏差，用地面气压做一次线性修正即可。
+ * 位势高度缺测 → 由标准大气压高公式反演 MSL 高度，并按地面气压做线性修正。
  */
 function levelHeightM(
-  hourly: OmHourly,
-  model: ModelId,
+  gph: number | null,
   level: (typeof PRESSURE_LEVELS)[number],
-  i: number,
   surfacePressure: number,
 ): number {
-  const gph = numOrNull(series(hourly, `geopotential_height_${level.hpa}hPa`, model)[i]);
-  if (gph != null && gph > 0) return gph;
+  if (isValidGph(gph)) return gph;
 
   // 标准大气：以 1013.25hPa 为海平面基准 → 直接得到 MSL
   const zStd = 44330 * (1 - Math.pow(level.hpa / 1013.25, 0.1903));
-  // 地面气压偏离标准值时，按等温大气的近似做一次厚度修正
-  // （低压环境整层气柱更厚，同一等压面抬升）
   const sp = clamp(Number.isFinite(surfacePressure) && surfacePressure > 0 ? surfacePressure : 1013.25, 300, 1100);
   const corr = 1 + (1013.25 - sp) * 0.00008;
   const z = zStd * corr;
@@ -490,9 +544,39 @@ function levelHeightM(
 
 function buildSamples(hourly: OmHourly, model: ModelId, offsetSeconds: number): HourlySample[] {
   const times = hourly.time;
+  if (!Array.isArray(times) || times.length === 0) return [];
+
+  // 循环外一次性提取所有变量序列引用，避免 72h 循环内数千次冗余数组分配
+  const spArr = seriesOrNull(hourly, 'surface_pressure', model);
+  const blhArr = seriesOrNull(hourly, 'boundary_layer_height', model);
+  const flhArr = seriesOrNull(hourly, 'freezing_level_height', model);
+  const dirArr = seriesOrNull(hourly, 'direct_radiation', model);
+  const difArr = seriesOrNull(hourly, 'diffuse_radiation', model);
+  const swArr = seriesOrNull(hourly, 'shortwave_radiation', model);
+  const terArr = seriesOrNull(hourly, 'terrestrial_radiation', model);
+  const capeArr = seriesOrNull(hourly, 'cape', model);
+  const ws500Arr = seriesOrNull(hourly, 'wind_speed_500hPa', model);
+  const wd500Arr = seriesOrNull(hourly, 'wind_direction_500hPa', model);
+  const tcwvArr = seriesOrNull(hourly, 'total_column_integrated_water_vapour', model);
+  const clLowArr = seriesOrNull(hourly, 'cloud_cover_low', model);
+  const clMidArr = seriesOrNull(hourly, 'cloud_cover_mid', model);
+  const clHighArr = seriesOrNull(hourly, 'cloud_cover_high', model);
+  const clTotArr = seriesOrNull(hourly, 'cloud_cover', model);
+  const precipArr = seriesOrNull(hourly, 'precipitation', model);
+  const rh2mArr = seriesOrNull(hourly, 'relative_humidity_2m', model);
+  const visArr = seriesOrNull(hourly, 'visibility', model);
+
+  const levelSeries = PRESSURE_LEVELS.map((lv) => ({
+    lv,
+    cloud: seriesOrNull(hourly, `cloud_cover_${lv.hpa}hPa`, model),
+    gph: seriesOrNull(hourly, `geopotential_height_${lv.hpa}hPa`, model),
+    temp: seriesOrNull(hourly, `temperature_${lv.hpa}hPa`, model),
+    rh: seriesOrNull(hourly, `relative_humidity_${lv.hpa}hPa`, model),
+  }));
+
   const out: HourlySample[] = [];
   for (let i = 0; i < times.length; i++) {
-    const timeMs = localIsoToUtcMs(times[i], offsetSeconds);
+    const timeMs = parseApiTimeMs(times[i], offsetSeconds);
     if (!Number.isFinite(timeMs)) continue;
     const scalarValid: NonNullable<HourlySample['scalarValid']> = {};
     const scalar = (field: HourlyScalarField, value: unknown, fallback = 0): number => {
@@ -500,7 +584,7 @@ function buildSamples(hourly: OmHourly, model: ModelId, offsetSeconds: number): 
       scalarValid[field] = parsed != null;
       return parsed ?? fallback;
     };
-    const sp = scalar('surfacePressureHpa', series(hourly, 'surface_pressure', model)[i], 1013.25);
+    const sp = scalar('surfacePressureHpa', spArr?.[i], 1013.25);
 
     const cloud = {} as Record<LevelKey, number>;
     const cloudValid: NonNullable<HourlySample['cloudValid']> = {};
@@ -508,16 +592,16 @@ function buildSamples(hourly: OmHourly, model: ModelId, offsetSeconds: number): 
     const levelHeightValid: NonNullable<HourlySample['levelHeightValid']> = {};
     const levelTemp: Partial<Record<LevelKey, number>> = {};
     const levelHumidity: Partial<Record<LevelKey, number>> = {};
-    for (const lv of PRESSURE_LEVELS) {
-      const cloudRaw = numOrNull(series(hourly, `cloud_cover_${lv.hpa}hPa`, model)[i]);
+    for (const { lv, cloud: cArr, gph: gArr, temp: tArr, rh: rArr } of levelSeries) {
+      const cloudRaw = numOrNull(cArr?.[i]);
       cloudValid[lv.key] = cloudRaw != null;
       cloud[lv.key] = cloudRaw == null ? 0 : clamp(cloudRaw, 0, 100);
-      levelHeightValid[lv.key] =
-        numOrNull(series(hourly, `geopotential_height_${lv.hpa}hPa`, model)[i]) != null;
-      levelHeight[lv.key] = levelHeightM(hourly, model, lv, i, sp);
-      const t = numOrNull(series(hourly, `temperature_${lv.hpa}hPa`, model)[i]);
+      const gphRaw = numOrNull(gArr?.[i]);
+      levelHeightValid[lv.key] = isValidGph(gphRaw);
+      levelHeight[lv.key] = levelHeightM(gphRaw, lv, sp);
+      const t = numOrNull(tArr?.[i]);
       if (t != null) levelTemp[lv.key] = t;
-      const rh = numOrNull(series(hourly, `relative_humidity_${lv.hpa}hPa`, model)[i]);
+      const rh = numOrNull(rArr?.[i]);
       if (rh != null) levelHumidity[lv.key] = clamp(rh, 0, 100);
     }
 
@@ -530,26 +614,23 @@ function buildSamples(hourly: OmHourly, model: ModelId, offsetSeconds: number): 
       scalarValid,
       levelTempC: levelTemp,
       levelHumidity,
-      boundaryLayerM: Math.max(0, scalar('boundaryLayerM', series(hourly, 'boundary_layer_height', model)[i])),
-      freezingLevelM: Math.max(0, scalar('freezingLevelM', series(hourly, 'freezing_level_height', model)[i])),
-      directRadiation: Math.max(0, scalar('directRadiation', series(hourly, 'direct_radiation', model)[i])),
-      diffuseRadiation: Math.max(0, scalar('diffuseRadiation', series(hourly, 'diffuse_radiation', model)[i])),
-      shortwaveRadiation: Math.max(0, scalar('shortwaveRadiation', series(hourly, 'shortwave_radiation', model)[i])),
-      terrestrialRadiation: Math.max(0, scalar('terrestrialRadiation', series(hourly, 'terrestrial_radiation', model)[i])),
-      cape: Math.max(0, scalar('cape', series(hourly, 'cape', model)[i])),
-      windSpeed500: Math.max(0, scalar('windSpeed500', series(hourly, 'wind_speed_500hPa', model)[i])),
-      windDir500: scalar('windDir500', series(hourly, 'wind_direction_500hPa', model)[i], Number.NaN),
-      totalColumnWaterVapour: Math.max(
-        0,
-        scalar('totalColumnWaterVapour', series(hourly, 'total_column_integrated_water_vapour', model)[i]),
-      ),
-      cloudLow: clamp(scalar('cloudLow', series(hourly, 'cloud_cover_low', model)[i]), 0, 100),
-      cloudMid: clamp(scalar('cloudMid', series(hourly, 'cloud_cover_mid', model)[i]), 0, 100),
-      cloudHigh: clamp(scalar('cloudHigh', series(hourly, 'cloud_cover_high', model)[i]), 0, 100),
-      cloudTotal: clamp(scalar('cloudTotal', series(hourly, 'cloud_cover', model)[i]), 0, 100),
-      precipitation: Math.max(0, scalar('precipitation', series(hourly, 'precipitation', model)[i])),
-      humidity: clamp(scalar('humidity', series(hourly, 'relative_humidity_2m', model)[i], 55), 0, 100),
-      visibilityM: clamp(scalar('visibilityM', series(hourly, 'visibility', model)[i]), 0, 120000),
+      boundaryLayerM: Math.max(0, scalar('boundaryLayerM', blhArr?.[i])),
+      freezingLevelM: Math.max(0, scalar('freezingLevelM', flhArr?.[i])),
+      directRadiation: Math.max(0, scalar('directRadiation', dirArr?.[i])),
+      diffuseRadiation: Math.max(0, scalar('diffuseRadiation', difArr?.[i])),
+      shortwaveRadiation: Math.max(0, scalar('shortwaveRadiation', swArr?.[i])),
+      terrestrialRadiation: Math.max(0, scalar('terrestrialRadiation', terArr?.[i])),
+      cape: Math.max(0, scalar('cape', capeArr?.[i])),
+      windSpeed500: Math.max(0, scalar('windSpeed500', ws500Arr?.[i])),
+      windDir500: scalar('windDir500', wd500Arr?.[i], Number.NaN),
+      totalColumnWaterVapour: Math.max(0, scalar('totalColumnWaterVapour', tcwvArr?.[i])),
+      cloudLow: clamp(scalar('cloudLow', clLowArr?.[i]), 0, 100),
+      cloudMid: clamp(scalar('cloudMid', clMidArr?.[i]), 0, 100),
+      cloudHigh: clamp(scalar('cloudHigh', clHighArr?.[i]), 0, 100),
+      cloudTotal: clamp(scalar('cloudTotal', clTotArr?.[i]), 0, 100),
+      precipitation: Math.max(0, scalar('precipitation', precipArr?.[i])),
+      humidity: clamp(scalar('humidity', rh2mArr?.[i], 55), 0, 100),
+      visibilityM: clamp(scalar('visibilityM', visArr?.[i]), 0, 120000),
       surfacePressureHpa: sp,
     });
   }
@@ -558,32 +639,28 @@ function buildSamples(hourly: OmHourly, model: ModelId, offsetSeconds: number): 
 
 function buildAerosol(hourly: OmHourly, offsetSeconds: number): AerosolSample[] {
   const times = hourly.time;
+  if (!Array.isArray(times) || times.length === 0) return [];
+  const aodArr = hourly['aerosol_optical_depth'] as Array<number | null> | undefined;
+  const dustArr = hourly['dust'] as Array<number | null> | undefined;
+  const pm25Arr = hourly['pm2_5'] as Array<number | null> | undefined;
+  const pm10Arr = hourly['pm10'] as Array<number | null> | undefined;
+  const rhArr = hourly['relative_humidity_2m'] as Array<number | null> | undefined;
+
   const out: AerosolSample[] = [];
   for (let i = 0; i < times.length; i++) {
-    const timeMs = localIsoToUtcMs(times[i], offsetSeconds);
+    const timeMs = parseApiTimeMs(times[i], offsetSeconds);
     if (!Number.isFinite(timeMs)) continue;
-    // Air quality API 不要模型后缀
-    const aodRaw = numOrNull((hourly['aerosol_optical_depth'] as Array<number | null>)?.[i]);
-    // PM / dust / RH 也必须保留 null 语义（第七轮 P1-05 / P2-05）。
-    //
-    // 上一版三个都用 `num(x)` 填 0，而 0 恰好满足 crystal 判据里的
-    // `PM < 25` 与 `DU < 40` —— 接口部分失败时反而被判成「水晶天」。
-    // 现在缺测时填**气候学中值**并标记 false，宁可保守也不虚高。
-    const dustRaw = numOrNull((hourly['dust'] as Array<number | null>)?.[i]);
-    const pm25Raw = numOrNull((hourly['pm2_5'] as Array<number | null>)?.[i]);
-    const pm10Raw = numOrNull((hourly['pm10'] as Array<number | null>)?.[i]);
-    const rhRaw = numOrNull((hourly['relative_humidity_2m'] as Array<number | null>)?.[i]);
+    const aodRaw = numOrNull(aodArr?.[i]);
+    const dustRaw = numOrNull(dustArr?.[i]);
+    const pm25Raw = numOrNull(pm25Arr?.[i]);
+    const pm10Raw = numOrNull(pm10Arr?.[i]);
+    const rhRaw = numOrNull(rhArr?.[i]);
     out.push({
       timeMs,
-      // 保留 null 语义：数值上仍需一个可用于插值的占位（0.22 = 气候学中值），
-      // 但 `aodValid` 明确标记它是不是真值。引擎据此把 `available` 判成 false。
       aod: clamp(aodRaw ?? CLIMATOLOGICAL_AOD, 0, 3),
-      // 气候学中值：全球城市背景 PM2.5 ≈ 20 µg/m³、沙尘 ≈ 10 µg/m³
       dust: Math.max(0, dustRaw ?? 10),
       pm25: Math.max(0, pm25Raw ?? 20),
       pm10: Math.max(0, pm10Raw ?? 30),
-      // RH 缺测时填 55（吸湿增长的中性起点），但标记 false；
-      // 引擎会优先用本模型的 2m 湿度（profile.local.humidity）。
       humidity: clamp(rhRaw ?? 55, 0, 100),
       aodValid: aodRaw != null && aodRaw >= 0,
       pmValid: pm25Raw != null && pm25Raw >= 0,
@@ -598,7 +675,7 @@ function buildAerosol(hourly: OmHourly, offsetSeconds: number): AerosolSample[] 
 export const CLIMATOLOGICAL_AOD = 0.22;
 
 // ═══════════════════════════════════════════════════════════════════════════
-// URL 构造
+// URL 构造（保留安全逗号列表未编码，减少 URL 长度膨胀）
 // ═══════════════════════════════════════════════════════════════════════════
 
 function coordsParam(points: GeoPoint[]): string {
@@ -608,8 +685,20 @@ function lonParam(points: GeoPoint[]): string {
   return points.map((p) => p.lon.toFixed(4)).join(',');
 }
 
+/** 仅允许逗号分隔的纯安全标识串保留裸逗号 */
+const SAFE_CSV_RE = /^[A-Za-z0-9_.,-]+$/;
+function buildQueryString(params: Record<string, string>): string {
+  return Object.entries(params)
+    .map(([k, v]) => {
+      const ek = encodeURIComponent(k);
+      const ev = SAFE_CSV_RE.test(v) ? v : encodeURIComponent(v);
+      return `${ek}=${ev}`;
+    })
+    .join('&');
+}
+
 function forecastUrl(points: GeoPoint[], models: ModelId[], startDate: string, endDate: string): string {
-  const q = new URLSearchParams({
+  const qs = buildQueryString({
     latitude: coordsParam(points),
     longitude: lonParam(points),
     hourly: HOURLY_VARS.join(','),
@@ -617,29 +706,31 @@ function forecastUrl(points: GeoPoint[], models: ModelId[], startDate: string, e
     start_date: startDate,
     end_date: endDate,
     timezone: 'auto',
+    timeformat: 'unixtime',
     windspeed_unit: 'kmh',
   });
-  return `${FORECAST_BASE}?${q.toString()}`;
+  return `${FORECAST_BASE}?${qs}`;
 }
 
 function airUrl(points: GeoPoint[], startDate: string, endDate: string): string {
-  const q = new URLSearchParams({
+  const qs = buildQueryString({
     latitude: coordsParam(points),
     longitude: lonParam(points),
     hourly: AIR_VARS.join(','),
     start_date: startDate,
     end_date: endDate,
     timezone: 'auto',
+    timeformat: 'unixtime',
   });
-  return `${AIR_BASE}?${q.toString()}`;
+  return `${AIR_BASE}?${qs}`;
 }
 
 function elevUrl(points: GeoPoint[]): string {
-  const q = new URLSearchParams({
+  const qs = buildQueryString({
     latitude: coordsParam(points),
     longitude: lonParam(points),
   });
-  return `${ELEV_BASE}?${q.toString()}`;
+  return `${ELEV_BASE}?${qs}`;
 }
 
 function asArray<T>(v: T | T[]): T[] {
@@ -657,21 +748,19 @@ export interface LoadOptions {
   models: ModelId[];
   /** 强制忽略缓存 */
   force?: boolean;
+  /** 仅读取本地缓存（配额冷却期使用，不发网络请求） */
+  cacheOnly?: boolean;
   signal?: AbortSignal;
 }
 
 export interface LoadResult {
   bundle: ForecastBundle;
+  /** 使用 API 真实 `tzOffsetSeconds` 解析后的事件时刻与方位 */
+  resolved: ResolvedEvent;
   tzOffsetSeconds: number;
   tzName: string;
   modelLabels: Record<ModelId, string>;
-  /**
-   * 本次结果是否来自**过期缓存**（网络/额度失败时的兜底）。
-   *
-   * 为 true 时 UI 必须显式告知用户「展示的是 X 分钟前的数据」以及
-   * 失败原因 —— 否则用户会把几十分钟前的旧预报当成实时数据，
-   * 这在日落前 20 分钟的场景里是危险的误导。
-   */
+  /** 本次结果是否来自过期缓存（网络/额度失败时的兜底） */
   stale?: boolean;
   /** 过期数据的年龄 (ms) */
   staleAgeMs?: number;
@@ -680,7 +769,7 @@ export interface LoadResult {
 }
 
 export async function loadForecastBundle(opts: LoadOptions): Promise<LoadResult> {
-  const { point, dateISO, mode, models, force } = opts;
+  const { point, dateISO, mode, models, force, cacheOnly } = opts;
   const resolved = resolveEvent(point, dateISO, mode);
   const grid = generateLightPathGrid(point.lat, point.lon, resolved.eventMs, mode);
 
@@ -691,82 +780,147 @@ export async function loadForecastBundle(opts: LoadOptions): Promise<LoadResult>
   });
 
   // ── 请求日期窗 ──
-  // 事件窗口是 [T0−20min, T0+40min]。如果 T0 在本地日期边界附近
-  // （例如高纬冬季 15:30、或低纬夏季 19:10 而 +40min 已跨日），
-  // 单日数据会覆盖不到事件窗口。这里请求 dateISO−1 ~ dateISO+1 三天，
-  // 既能覆盖跨日，也能让「前后一小时」插值有真实邻点可依。
+  // 钳制 endDate 至 UTC 今天 +15 天上限，避免 16 天越界触发 HTTP 400
   const pad = (iso: string, deltaDays: number): string => {
     const t = Date.parse(`${iso}T00:00:00Z`) + deltaDays * 86400000;
     return new Date(t).toISOString().slice(0, 10);
   };
-  const startDate = pad(dateISO, -1);
-  const endDate = pad(dateISO, 1);
+  const maxEndDate = new Date(Date.now() + 15 * 86400000).toISOString().slice(0, 10);
+  const rawEndDate = pad(dateISO, 1);
+  const endDate = rawEndDate > maxEndDate ? maxEndDate : rawEndDate;
+  const rawStartDate = pad(dateISO, -1);
+  const startDate = rawStartDate > endDate ? endDate : rawStartDate;
 
   const cacheKey = [
-    // 与请求用的光环点保持同一精度（toFixed(4)）。上一版这里用 toFixed(3)，
-    // 约 110m 的粒度，于是相邻 100m 的两个机位会命中同一份缓存。
     point.lat.toFixed(4),
     point.lon.toFixed(4),
     dateISO,
     mode,
-    // **缓存必须按「全集」而不是「当前选中的子集」建键**（第四轮 RES-11）。
-    //
-    // 上一版拼 `models.slice().sort().join('-')`：用户先关掉 ICON 再切城市，
-    // 之后重新勾选 ICON 时键变成 `ecmwf-gfs-icon`，与之前的键不匹配 ——
-    // 触发全量 3 模型重新请求（约 106.5 单位），白白浪费配额。
-    //
-    // 改成固定全集后，同一地点/日期的缓存对任意子集都命中；
-    // `hydrate` 再按调用方要的 `models` 投影出对应的数据集。
-    // 这样开关模型只影响内存里的对比，不影响网络请求。
     MODEL_ALL.join('-'),
   ].join('|');
 
   const isPast = Date.parse(`${dateISO}T00:00:00Z`) < Date.now() - 86400000;
   const ttl = isPast ? CACHE_TTL_PAST_MS : CACHE_TTL_LIVE_MS;
 
-  // 新鲜缓存：直接用
-  const fresh = force ? null : cacheGet<CachedBundle>(cacheKey, ttl);
-  if (fresh) {
-    return hydrate(fresh, ringPoints, grid, models, resolved, true);
+  const cachedEntry = force ? null : cacheGetEntry<CachedBundle>(cacheKey, ttl);
+  const cachedModels = new Set<ModelId>(cachedEntry ? modelsInCache(cachedEntry.value) : []);
+  const missingModels = models.filter((m) => !cachedModels.has(m));
+  const hasAnyCachedModel = cachedEntry != null && models.some((m) => cachedModels.has(m));
+  if (cachedEntry && !cachedEntry.stale && missingModels.length === 0) {
+    const finalResolved = resolveEvent(point, dateISO, mode, cachedEntry.value.tzOffsetSeconds);
+    return hydrate(cachedEntry.value, ringPoints, grid, models, finalResolved, true);
   }
 
-  // 过期但仍在保留期内：先记下来，网络失败时兜底
-  const staleEntry = cacheGetEntry<CachedBundle>(cacheKey, ttl);
+  // 配额冷却期仅读本地缓存：只要命中至少一个请求模型的未超 24h 缓存即返回，否则明确报错
+  if (cacheOnly) {
+    if (cachedEntry && hasAnyCachedModel) {
+      const finalResolved = resolveEvent(point, dateISO, mode, cachedEntry.value.tzOffsetSeconds);
+      return hydrate(cachedEntry.value, ringPoints, grid, models, finalResolved, true, {
+        stale: cachedEntry.stale,
+        staleAgeMs: cachedEntry.ageMs,
+        staleReason: 'Open-Meteo 额度冷却中，展示本地缓存数据',
+      });
+    }
+    throw new Error('当前城市无可用本地缓存');
+  }
 
+  // 仅在基础缓存本身新鲜时复用旧模型；过期缓存必须全量刷新，避免给旧数据打上新时间戳
+  const cachedBase =
+    cachedEntry && !cachedEntry.stale && missingModels.length > 0 ? cachedEntry.value : null;
+  const requestModels = cachedBase ? missingModels : models;
   const signal = opts.signal;
-  let fcRaw: OmPointResponse | OmPointResponse[];
-  let aqRaw: OmPointResponse | OmPointResponse[] | null;
-  let elRaw: { elevation: number[] } | null;
+
+  const baseHasAerosol = cachedBase
+    ? cachedBase.rings.some((r) => readCachedAerosol(r).length > 0)
+    : false;
+  const needAir = !cachedBase || !baseHasAerosol;
+  const needElev = !cachedBase || !cachedBase.terrainAvailable;
+
+  let fcByModel: Partial<Record<ModelId, OmPointResponse[]>> = {};
+  let succeededModels: ModelId[] = [];
+  let aqRaw: OmPointResponse | OmPointResponse[] | null = null;
+  let elRaw: { elevation: number[] } | null = null;
+  let forecastApiCalls = 1;
+
+  const fetchForecastWithFallback = async (): Promise<{
+    byModel: Partial<Record<ModelId, OmPointResponse[]>>;
+    succeeded: ModelId[];
+    calls: number;
+  }> => {
+    try {
+      const raw = await fetchJson<OmPointResponse | OmPointResponse[]>(
+        forecastUrl(ringPoints, requestModels, startDate, endDate),
+        0,
+        signal,
+      );
+      const arr = asArray(raw);
+      const byModel: Partial<Record<ModelId, OmPointResponse[]>> = {};
+      for (const m of requestModels) byModel[m] = arr;
+      return { byModel, succeeded: [...requestModels], calls: 1 };
+    } catch (e) {
+      if (signal?.aborted || (e as Error)?.name === 'AbortError') throw e;
+      if (e instanceof QuotaExhaustedError || e instanceof RateLimitError) throw e;
+      // 多模型合并请求遇到非 429 的 4xx/5xx 时，自动降级为逐模型并发拉取
+      if (requestModels.length > 1) {
+        const settled = await Promise.allSettled(
+          requestModels.map((m) =>
+            fetchJson<OmPointResponse | OmPointResponse[]>(
+              forecastUrl(ringPoints, [m], startDate, endDate),
+              0,
+              signal,
+            ).then((raw) => ({ m, arr: asArray(raw) })),
+          ),
+        );
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        const byModel: Partial<Record<ModelId, OmPointResponse[]>> = {};
+        const succeeded: ModelId[] = [];
+        let firstErr: unknown = null;
+        for (const item of settled) {
+          if (item.status === 'fulfilled') {
+            byModel[item.value.m] = item.value.arr;
+            succeeded.push(item.value.m);
+          } else {
+            if (item.reason instanceof QuotaExhaustedError) throw item.reason;
+            if (!firstErr) firstErr = item.reason;
+          }
+        }
+        if (succeeded.length > 0) {
+          return { byModel, succeeded, calls: 1 + requestModels.length };
+        }
+        throw new Error(`气象场请求失败：${((firstErr ?? e) as Error).message}`);
+      }
+      throw new Error(`气象场请求失败：${(e as Error).message}`);
+    }
+  };
+
   try {
-    [fcRaw, aqRaw, elRaw] = await Promise.all([
-      fetchJson<OmPointResponse | OmPointResponse[]>(forecastUrl(ringPoints, models, startDate, endDate), 0, signal).catch(
-        (e) => {
-          if (signal?.aborted) throw e;
-          // 额度耗尽要把原文透传（它的 message 已经写清楚了），
-          // 其他错误加上"气象场请求失败"前缀便于定位
-          if (e instanceof QuotaExhaustedError) throw e;
-          throw new Error(`气象场请求失败：${(e as Error).message}`);
-        },
-      ),
-      fetchJson<OmPointResponse | OmPointResponse[]>(airUrl(ringPoints, startDate, endDate), 0, signal).catch(() => null),
-      fetchJson<{ elevation: number[] }>(elevUrl(ringPoints), 0, signal).catch(() => null),
+    const [fcRes, aqRes, elRes] = await Promise.all([
+      fetchForecastWithFallback(),
+      needAir
+        ? fetchJson<OmPointResponse | OmPointResponse[]>(airUrl(ringPoints, startDate, endDate), 0, signal).catch(() => null)
+        : Promise.resolve(null),
+      needElev
+        ? fetchJson<{ elevation: number[] }>(elevUrl(ringPoints), 0, signal).catch(() => null)
+        : Promise.resolve(null),
     ]);
+    fcByModel = fcRes.byModel;
+    succeededModels = fcRes.succeeded;
+    forecastApiCalls = fcRes.calls;
+    aqRaw = aqRes;
+    elRaw = elRes;
   } catch (err) {
-    // ── 网络/额度失败时的过期缓存兜底 ──
-    //
-    // 这是「整页空白」与「显示稍旧的数据 + 明确提示」之间的差别。
-    // 宁可给用户一份 40 分钟前的预报并标注数据年龄，也不要给他一片黑屏 ——
-    // 尤其当日落只剩 20 分钟的时候。
-    if (signal?.aborted) throw err;
-    if (staleEntry) {
-      const ageMin = Math.round(staleEntry.ageMs / 60000);
+    // ── 网络/额度失败时的缓存兜底（含部分模型新鲜缓存与过期缓存） ──
+    if (signal?.aborted || (err as Error)?.name === 'AbortError') throw err;
+    if (cachedEntry && hasAnyCachedModel) {
+      const ageMin = Math.round(cachedEntry.ageMs / 60000);
       console.warn(
         `[aetherglow] 网络请求失败，回退到 ${ageMin} 分钟前的缓存数据：`,
         (err as Error).message,
       );
-      return hydrate(staleEntry.value, ringPoints, grid, models, resolved, true, {
-        stale: true,
-        staleAgeMs: staleEntry.ageMs,
+      const finalResolved = resolveEvent(point, dateISO, mode, cachedEntry.value.tzOffsetSeconds);
+      return hydrate(cachedEntry.value, ringPoints, grid, models, finalResolved, true, {
+        stale: cachedEntry.stale,
+        staleAgeMs: cachedEntry.ageMs,
         staleReason: (err as Error).message,
       });
     }
@@ -776,83 +930,87 @@ export async function loadForecastBundle(opts: LoadOptions): Promise<LoadResult>
   // 请求返回后若已被取消，丢弃结果（不写缓存、不覆盖新结果）
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-  const fc = asArray(fcRaw);
+  const firstFc = succeededModels.length ? fcByModel[succeededModels[0]] ?? [] : [];
+  const allFcResponses: OmPointResponse[] = [];
+  for (const m of succeededModels) {
+    const list = fcByModel[m];
+    if (list) allFcResponses.push(...list);
+  }
   const aq = aqRaw ? asArray(aqRaw) : [];
+  const tzOffsetSeconds =
+    cachedBase?.tzOffsetSeconds ?? firstFc[0]?.utc_offset_seconds ?? estimateOffsetSeconds(point.lon);
+  const tzName = cachedBase?.tzName ?? firstFc[0]?.timezone ?? 'GMT';
 
-  // 以观测点（第一个点）的时区为准，用于 UI 展示与本地时钟。
-  const tzOffsetSeconds = fc[0]?.utc_offset_seconds ?? estimateOffsetSeconds(point.lon);
-  const tzName = fc[0]?.timezone ?? 'GMT';
+  // 拿到 API 真实 tzOffsetSeconds 后重算事件时刻与方位
+  const finalResolved = resolveEvent(point, dateISO, mode, tzOffsetSeconds);
 
   const elevations = elRaw?.elevation ?? ringPoints.map(() => 0);
-  const terrain: TerrainSample[] = ringPoints.map((p, i) => ({
-    ringKm: RING_KM[i],
-    point: p,
-    elevationM: Math.max(0, num(elevations[i])),
-  }));
-  const localElevationM = terrain[0].elevationM;
-  // 地形是否真实可用：看 API 是否返回了 elevation 数组。
-  // **不能用 `some(e > 0)`** —— 沿海城市地面恰为 0m，会被误判为缺测。
-  const terrainAvailable = elRaw != null && Array.isArray(elRaw.elevation) && elRaw.elevation.length > 0;
+  const hasNewTerrain = elRaw != null && Array.isArray(elRaw.elevation) && elRaw.elevation.length > 0;
+  const terrain: TerrainSample[] =
+    hasNewTerrain || !cachedBase
+      ? ringPoints.map((p, i) => ({
+          ringKm: RING_KM[i],
+          point: p,
+          elevationM: Math.max(0, num(elevations[i])),
+        }))
+      : cachedBase.terrain;
+  const localElevationM = hasNewTerrain || !cachedBase ? terrain[0].elevationM : cachedBase.localElevationM;
+  const terrainAvailable = hasNewTerrain ? true : (cachedBase?.terrainAvailable ?? false);
 
-  const ringSeries: Record<ModelId, RingSeries[]> = {} as Record<ModelId, RingSeries[]>;
-  const ringAerosol: Record<ModelId, RingAerosol[]> = {} as Record<ModelId, RingAerosol[]>;
-
-  // `timezone=auto` 对每个坐标返回**该坐标自己的** utc_offset_seconds。
-  // 450km 的环可能跨时区（如乌鲁木齐 87°E 与 450km 外的 81°E），
-  // 若统一用观测点偏移解析，远环的小时序列会整体错位若干小时 ——
-  // 而远环正是"光路上游云况"的来源。因此逐环用各自的偏移。
+  const ringSeries: Partial<Record<ModelId, RingSeries[]>> = {};
   const offsetOf = (resp: OmPointResponse | undefined): number =>
     Number.isFinite(resp?.utc_offset_seconds) ? (resp!.utc_offset_seconds as number) : tzOffsetSeconds;
 
-  for (const m of models) {
+  for (const m of succeededModels) {
+    const fcList = fcByModel[m] ?? [];
     ringSeries[m] = ringPoints.map((p, i) => {
-      const resp = fc[i];
+      const resp = fcList[i];
       return {
         ringKm: RING_KM[i],
         point: p,
         samples: resp ? buildSamples(resp.hourly, m, offsetOf(resp)) : [],
       };
     });
-    ringAerosol[m] = ringPoints.map((p, i) => {
-      const resp = aq[i];
-      return {
-        ringKm: RING_KM[i],
-        point: p,
-        // `||` 会把合法的 0（伦敦/UTC+0）当成 falsy 而回退到调用方的偏移，
-        // 在两个偏移不同时（例如观测点 UTC+1、环跨到 UTC+0）产生整小时错位。
-        samples: resp ? buildAerosol(resp.hourly, offsetOf(resp)) : [],
-      };
-    });
   }
 
+  // 单份共享 CAMS 气溶胶序列（避免按模型复制 3 份）
+  const sharedAerosolByRing: AerosolSample[][] = ringPoints.map((_p, i) => {
+    const resp = aq[i];
+    if (resp) return buildAerosol(resp.hourly, offsetOf(resp));
+    return readCachedAerosol(cachedBase?.rings[i]);
+  });
+
+  const baseModels = cachedBase ? modelsInCache(cachedBase) : [];
+  const presentModels = [...new Set<ModelId>([...baseModels, ...succeededModels])];
+  const extraCalls = (needAir ? 1 : 0) + (needElev ? 1 : 0);
+
   const payload: CachedBundle = {
-    fetchedAt: Date.now(),
+    fetchedAt: cachedBase?.fetchedAt ?? Date.now(),
     tzOffsetSeconds,
     tzName,
     localElevationM,
     terrain,
     terrainAvailable,
-    // 位势高度是否有真实值：任一时次任一层拿到了 geopotential_height
-    gphAvailable: hasRealGph(fc),
-    gridLat: fc[0]?.latitude ?? point.lat,
-    gridLon: fc[0]?.longitude ?? point.lon,
-    rings: ringPoints.map((p, i) => ({
-      ringKm: RING_KM[i],
-      point: p,
-      series: Object.fromEntries(models.map((m) => [m, ringSeries[m][i].samples])) as Record<
-        ModelId,
-        HourlySample[]
-      >,
-      aerosol: Object.fromEntries(models.map((m) => [m, ringAerosol[m][i].samples])) as Record<
-        ModelId,
-        AerosolSample[]
-      >,
-    })),
-    apiCalls: 3,
+    gphAvailable: hasRealGph(allFcResponses) || cachedBase?.gphAvailable === true,
+    gridLat: cachedBase?.gridLat ?? firstFc[0]?.latitude ?? point.lat,
+    gridLon: cachedBase?.gridLon ?? firstFc[0]?.longitude ?? point.lon,
+    modelsPresent: presentModels,
+    rings: ringPoints.map((p, i) => {
+      const series = { ...cachedBase?.rings[i]?.series } as Record<ModelId, HourlySample[]>;
+      for (const m of succeededModels) {
+        series[m] = ringSeries[m]![i].samples;
+      }
+      return { ringKm: RING_KM[i], point: p, series, aerosol: sharedAerosolByRing[i] };
+    }),
+    apiCalls: cachedBase ? cachedBase.apiCalls + forecastApiCalls + extraCalls : forecastApiCalls + extraCalls,
   };
 
-  cacheSet(cacheKey, payload);
-  return hydrate(payload, ringPoints, grid, models, resolved, false);
+  // 若本次需要拉取气溶胶或地形但失败，将缓存 TTL 缩至 2 分钟以便尽快恢复
+  const degraded = (needAir && aqRaw == null) || (needElev && elRaw == null);
+  const cacheTimestamp = degraded ? Date.now() - ttl + CACHE_DEGRADED_TTL_MS : Date.now();
+  cacheSet(cacheKey, payload, cacheTimestamp);
+
+  return hydrate(payload, ringPoints, grid, models, finalResolved, false);
 }
 
 // ── 缓存结构（扁平化，便于 JSON 存储） ────────────────────────────────
@@ -861,7 +1019,8 @@ interface CachedRing {
   ringKm: number;
   point: GeoPoint;
   series: Record<ModelId, HourlySample[]>;
-  aerosol: Record<ModelId, AerosolSample[]>;
+  /** 新格式为单份共享 AerosolSample[]；向后兼容旧缓存的按模型字典格式 */
+  aerosol: AerosolSample[] | Record<ModelId, AerosolSample[]>;
 }
 
 interface CachedBundle {
@@ -870,37 +1029,38 @@ interface CachedBundle {
   tzName: string;
   localElevationM: number;
   terrain: TerrainSample[];
-  /** 地形数据是否真实可用（0m 沿海城市也算可用） */
   terrainAvailable?: boolean;
-  /** 位势高度是否为真实模式值 */
   gphAvailable?: boolean;
   gridLat: number;
   gridLon: number;
   rings: CachedRing[];
   apiCalls: number;
+  modelsPresent?: ModelId[];
+}
+
+function readCachedAerosol(ring: CachedRing | undefined): AerosolSample[] {
+  if (!ring?.aerosol) return [];
+  if (Array.isArray(ring.aerosol)) return ring.aerosol;
+  return Object.values(ring.aerosol).find((s) => Array.isArray(s) && s.length > 0) ?? [];
+}
+
+function modelsInCache(payload: CachedBundle): ModelId[] {
+  const declared = payload.modelsPresent ?? MODEL_ALL;
+  return declared.filter((m) => payload.rings.some((r) => (r.series[m]?.length ?? 0) > 0));
 }
 
 /**
  * 检查响应里是否真的有位势高度序列。
- *
- * 逐层任一模型任一时刻非空即算可用 —— 因为引擎实际取的是"主模型 + 交叉校验"，
- * 只要数据源在某处提供了真实值，就不该按"退回标称值"处理（那会白扣 18% 置信度）。
- * 旧的 `|h − nominal| > 1` 判据会把恰好接近标准大气的真实探空判成缺测。
  */
 function hasRealGph(responses: Array<OmPointResponse | undefined>): boolean {
-  // **注意键名带模型后缀**：多模型请求返回的是
-  //   `geopotential_height_500hPa_ecmwf_ifs025`
-  // 不是裸的 `geopotential_height_500hPa`。只查裸键名会永远找不到 ——
-  // 这正是上一版一直报 `gphAvailable: false` 的根因（白扣 18% 置信度）。
-  // 所以这里按前缀匹配任何 geopotential_height_* 键。
   for (const resp of responses) {
     if (!resp?.hourly) continue;
-    const hourly = resp.hourly as unknown as Record<string, Array<number | null> | string[]>;
+    const hourly = resp.hourly as unknown as Record<string, Array<number | null> | Array<number | string>>;
     for (const key of Object.keys(hourly)) {
       if (!key.startsWith('geopotential_height_')) continue;
       const arr = hourly[key];
       if (!Array.isArray(arr)) continue;
-      if (arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) return true;
+      if (arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > -500 && v < 30000)) return true;
     }
   }
   return false;
@@ -908,19 +1068,8 @@ function hasRealGph(responses: Array<OmPointResponse | undefined>): boolean {
 
 /**
  * 用其他模型的非空值补齐本模型缺失的大尺度标量。
- *
- * 只补 `boundaryLayerM` / `freezingLevelM` 两个字段：
- *  · 都是单值标量，跨模型借用误差远小于"直接用 0"
- *  · 逐样本、逐环匹配（按时间戳找最近样本），不做外推
  */
 function backfillModelScalars(datasets: Record<ModelId, ModelDataset>, models: ModelId[]): void {
-  // **补齐清单必须覆盖所有「部分模型恒为 null」的标量**（P1 修复）。
-  //  · boundaryLayerM         仅 GFS 提供
-  //  · freezingLevelM         ECMWF 无
-  //  · visibilityM            ECMWF / ICON 全 null（只有 GFS 有）
-  //  · totalColumnWaterVapour ICON 全 null
-  // 漏掉后两项的后果：每次插值都要在引擎里现场跨模型借（约 95 次/预测），
-  // 且 ICON 作主源时 tcwvFactor 静默失效为 1（吸湿增长完全不生效）。
   const fields = ['boundaryLayerM', 'freezingLevelM', 'visibilityM', 'totalColumnWaterVapour'] as const;
   for (const m of models) {
     const ds = datasets[m];
@@ -931,43 +1080,36 @@ function backfillModelScalars(datasets: Record<ModelId, ModelDataset>, models: M
       .filter((d) => d?.rings?.length);
 
     for (const field of fields) {
-      // **逐环逐时次回填**，不能用整场 `some(...)` 一刀切（第四轮 RES-08）。
-      //
-      // 上一版：`hasAny = ds.rings.some(r => r.samples.some(s => s[field] > 0))`，
-      // 只要 48 小时序列里**任意一个**样本非零就 `continue` 跳过整个模型。
-      // 但真实缺测是局部的：GFS 的 boundary_layer_height 常在夜间为 0（模式
-      // 输出的合法物理值），若日落窗口恰好在夜间，整条回填被跳过，
-      // 引擎只能退回兜底常量。
-      //
-      // 现在缺口按 (环, 时次) 粒度判断，并且**只补真正的缺失** ——
-      // 已有的 0 若 scalarValid 为 true（模式确实报了 0，例如夜间边界层）
-      // 不当成缺测，避免用别的模型覆盖一个合法的物理零值。
+      const allowZero = field === 'freezingLevelM' || field === 'boundaryLayerM';
+      const isValidDonorSample = (s: HourlySample): boolean => {
+        const v = s[field];
+        if (typeof v !== 'number' || !Number.isFinite(v)) return false;
+        if (s.scalarValid?.[field] === true) return allowZero ? v >= 0 : v > 0;
+        return v > 0;
+      };
+
       for (const ring of ds.rings) {
         const donorRing = donors
           .map((d) => d.rings.find((r) => r.ringKm === ring.ringKm))
-          .find((r) => r && r.samples.some((s) => (s[field] ?? 0) > 0));
+          .find((r) => r && r.samples.some(isValidDonorSample));
         if (!donorRing) continue;
-        // 捐赠方的时间序列只排序一次（原来在内层每次都重扫）
         for (const sample of ring.samples) {
           const own = sample[field] ?? 0;
-          const ownValid = sample.scalarValid?.[field] ?? own > 0;
-          if (own > 0 || ownValid) continue;
-          // 找时间最近的多方样本
+          const ownValid = sample.scalarValid?.[field] === true || (sample.scalarValid?.[field] === undefined && own > 0);
+          if (ownValid) continue;
           let best: HourlySample | null = null;
           let bestDt = Infinity;
           for (const ds2 of donorRing.samples) {
+            if (!isValidDonorSample(ds2)) continue;
             const dt = Math.abs(ds2.timeMs - sample.timeMs);
             if (dt < bestDt) {
               bestDt = dt;
               best = ds2;
             }
           }
-          const v = best?.[field] ?? 0;
-          if (v > 0 && bestDt <= 45 * 60000) {
-            sample[field] = v;
-            // 借来的值是**真实模式数据**（只是来自另一个模型），必须同步更新
-            // 有效性标记 —— 否则 `interpolateHourly` 的缺测过滤会把它当成
-            // "本模型缺测"而剔除，补齐等于没做。
+          const borrowed = best?.[field];
+          if (typeof borrowed === 'number' && Number.isFinite(borrowed) && bestDt <= 45 * 60000) {
+            sample[field] = borrowed;
             if (sample.scalarValid) sample.scalarValid[field] = true;
           }
         }
@@ -981,10 +1123,16 @@ function hydrate(
   ringPoints: GeoPoint[],
   _grid: unknown,
   models: ModelId[],
-  _resolved: ResolvedEvent,
+  resolved: ResolvedEvent,
   cached: boolean,
   stale?: { stale: boolean; staleAgeMs: number; staleReason: string },
 ): LoadResult {
+  const sharedAerosol: RingAerosol[] = payload.rings.map((r) => ({
+    ringKm: r.ringKm,
+    point: r.point,
+    samples: readCachedAerosol(r),
+  }));
+
   const modelDatasets = {} as Record<ModelId, ModelDataset>;
   for (const m of models) {
     modelDatasets[m] = {
@@ -998,37 +1146,10 @@ function hydrate(
         point: r.point,
         samples: r.series[m] ?? [],
       })),
-      aerosol: payload.rings.map((r) => ({
-        ringKm: r.ringKm,
-        point: r.point,
-        samples: r.aerosol[m] ?? [],
-      })),
+      aerosol: sharedAerosol,
     };
   }
 
-  // 补齐缺失模型（缓存只含部分模型时）
-  for (const m of models) {
-    if (!modelDatasets[m]) {
-      modelDatasets[m] = {
-        model: m,
-        label: MODEL_META[m].label,
-        gridLat: payload.gridLat,
-        gridLon: payload.gridLon,
-        gridElevationM: payload.localElevationM,
-        rings: [],
-        aerosol: [],
-      };
-    }
-  }
-
-  // ── 跨模型补齐大尺度标量 ──
-  //
-  // 实测：`boundary_layer_height` 只有 GFS 提供（ECMWF/ICON 全 null），
-  // `freezing_level_height` ECMWF 不提供。这两个量对「霾层厚度」「冰/水云分界」
-  // 都是必要输入，缺失时相关物理判据会静默失效。
-  //
-  // 它们都是**大尺度标量**（不像云量那样有强局地性），跨模型借用可接受。
-  // 在数据层做（而不是引擎层），这样 UI、诊断、导出都能拿到补齐后的值。
   backfillModelScalars(modelDatasets, models);
 
   const bundle: ForecastBundle = {
@@ -1044,6 +1165,7 @@ function hydrate(
 
   return {
     bundle,
+    resolved,
     tzOffsetSeconds: payload.tzOffsetSeconds,
     tzName: payload.tzName,
     modelLabels: Object.fromEntries(models.map((m) => [m, MODEL_META[m].label])) as Record<ModelId, string>,
@@ -1056,11 +1178,16 @@ function hydrate(
 /** 清理所有 AetherGlow 缓存 */
 export function clearCache(): number {
   let n = 0;
-  for (const k of Object.keys(localStorage)) {
-    if (k.startsWith(CACHE_PREFIX)) {
-      localStorage.removeItem(k);
-      n++;
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (key?.startsWith('aetherglow:')) {
+        localStorage.removeItem(key);
+        n++;
+      }
     }
+  } catch {
+    return 0;
   }
   return n;
 }

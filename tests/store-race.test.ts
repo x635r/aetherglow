@@ -74,3 +74,43 @@ describe('store 请求竞态', () => {
     expect(useStore.getState().status).toBe('ready');
   });
 });
+
+
+describe('模型启用时的事件窗数据检查', () => {
+  function modelToggleBundle(empty: boolean) {
+    const a = buildScenario({ name: 'primary', cover: {}, expect: [0, 2] });
+    const g = buildScenario({ name: 'gfs', cover: {}, expect: [0, 2] }, 'gfs');
+    a.models.gfs = g.models.gfs;
+    if (empty) {
+      for (const ring of a.models.gfs.rings) ring.samples = [];
+    } else {
+      for (const ring of a.models.gfs.rings) {
+        expect(ring.samples.length).toBeGreaterThan(0);
+        for (const sample of ring.samples) expect(sample.cloud['600']).toBe(0);
+      }
+    }
+    useStore.setState({
+      bundle: a,
+      resolved: {
+        eventMs: Date.UTC(2026, 10, 3, 9, 5), azimuthDeg: 250, exists: true,
+        mode: 'sunset', localDayStartUtcMs: Date.UTC(2026, 10, 2, 16),
+      },
+      ozoneDu: 300,
+    });
+    return a;
+  }
+
+  it('六环存在但 samples 为空时仍补拉，不启用空模型', () => {
+    modelToggleBundle(true);
+    loadForecastBundleMock.mockReturnValue(new Promise(() => {}));
+    useStore.getState().toggleModel('gfs');
+    expect(loadForecastBundleMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('事件窗内合法全零云量样本算已加载，不重复请求', () => {
+    modelToggleBundle(false);
+    useStore.getState().toggleModel('gfs');
+    expect(loadForecastBundleMock).not.toHaveBeenCalled();
+    expect(useStore.getState().query.models).toContain('gfs');
+  });
+});

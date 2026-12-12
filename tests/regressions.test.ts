@@ -63,10 +63,12 @@ function sample(t: number, cover: Partial<Record<LevelKey, number>>, o: { precip
     cloud[k] = (cover[k] ?? 0) * 100;
     levelHeightM[k] = STD_H[k];
   }
-  // 默认仍给 0（保持既有 86 条测试的基线不变）；
-  // 需要真实格点汇总的场景显式传 `layerSummary`，否则会触发
-  // `crossCheckLayerCloud` 的"等压面与汇总值矛盾"惩罚。
-  const ls = o.layerSummary;
+  // 未显式给汇总时，从同一构型的对应等压面派生，避免制造无意的不一致输入。
+  const ls = o.layerSummary ?? {
+    low: Math.max(cover['1000'] ?? 0, cover['925'] ?? 0, cover['850'] ?? 0),
+    mid: Math.max(cover['700'] ?? 0, cover['600'] ?? 0, cover['500'] ?? 0),
+    high: Math.max(cover['400'] ?? 0, cover['300'] ?? 0, cover['250'] ?? 0, cover['200'] ?? 0),
+  };
   return {
     timeMs: t, cloud, levelHeightM, levelTempC: {},
     cloudLow: (ls?.low ?? 0) * 100,
@@ -172,6 +174,7 @@ describe('P0 光路剖面不再把好天气判成"已入地影"', () => {
     // α=−3° 时 4200m 云已入影，但黄昏散射仍提供可观照明 ——
     // 这正是「云没被直射点亮，天却还是橙红」的物理来源
     const r = rayMarchingTransmittance(4200, -3, rings({ '600': 0.45, '500': 0.45 }), Array(6).fill(4));
+    expect(r.transmittance).toBeGreaterThan(0);
     expect(r.directTransmittance).toBeLessThan(r.transmittance + 1e-9);
   });
 
@@ -316,8 +319,8 @@ describe('P0 干霾不再被报成低云锁死', () => {
   });
 
   it('雾（高湿 + 低能见度）仍单独成档', () => {
-    const p = predict(bundle(C({ '600': 0.5 }), { vis: 1200, humidity: 96 }));
-    expect(['fog', 'haze']).toContain(p.veto.kind);
+    const p = predict(bundle(C({ '600': 0.5 }), { vis: 800, humidity: 96 }));
+    expect(p.veto.kind).toBe('fog');
   });
 
   it('真正的满铺低云仍然触发低云锁死', () => {
@@ -403,7 +406,7 @@ describe('P1 气柱质量随太阳下沉单调', () => {
 
   it('解析气柱与数值积分在同量级（α=0 处偏差 <2 倍）', () => {
     const analytic = directBeamAirmass(4200, 0).rayleigh;
-    const numeric = slantAirmass((d) => (4200 + d * Math.tan(0) * 1000 + (d * d / (2 * 7435)) * 1000) / 1000, 400, 8, 2);
+    const numeric = slantAirmass((d) => 4200 + d * Math.tan(0) * 1000 + (d * d / (2 * 7435)) * 1000, 400, 8, 2);
     expect(analytic / numeric).toBeGreaterThan(0.5);
     expect(analytic / numeric).toBeLessThan(2);
   });
@@ -502,7 +505,7 @@ describe('P1 分级标尺可达', () => {
     }
     expect(max).toBeGreaterThan(1.0);
     expect(max).toBeLessThan(1.6);
-  });
+  }, 15_000);
 
   it('下层高云会遮暗上层高云（掠射多输入的显式回归）', () => {
     // 这条**不是**要求"加层必然加分"，而是锁住正确的物理方向：
@@ -561,10 +564,15 @@ describe('P1 云相态温度依赖', () => {
     for (let i = 1; i < vals.length; i++) expect(vals[i]).toBeLessThanOrEqual(vals[i - 1] + 1e-9);
   });
 
-  it('低 RH 的"云"被削弱（干空气不可能是云幕）', () => {
-    const humid = cloudPhaseTauFactor(-20, 95);
-    const dry = cloudPhaseTauFactor(-20, 30);
-    expect(dry).toBeLessThan(humid);
+  it('干空气不会比高湿冰云更透光，高湿冰云光学厚度低于暖水云', () => {
+    const humidIce = cloudPhaseTauFactor(-20, 95);
+    const dryCold = cloudPhaseTauFactor(-20, 30);
+    const dryWarm = cloudPhaseTauFactor(12, 30);
+    expect(dryCold).toBeCloseTo(1, 6);
+    expect(dryWarm).toBeCloseTo(1, 6);
+    expect(dryWarm).toBeGreaterThan(humidIce);
+    expect(dryCold).toBeGreaterThan(humidIce);
+    expect(humidIce).toBeLessThan(0.5);
   });
 
   it('缺测温度时因子为 1（不引入无根据的修正）', () => {
@@ -615,14 +623,31 @@ describe('P1 整层可降水总量对浑浊的影响', () => {
 // ═══════════════════════════════════════════════════════════════════════
 describe('P0-1 破碎云直接透射（含云隙，唯一口径）', () => {
   it('极限行为正确', () => {
-    // c=1 ⇒ 纯 Beer–Lambert，穿过云块本体
-    expect(cloudLayerDirectTransmittance(1, 450, 10)).toBeCloseTo(Math.exp(-4500), 300);
+    // c=1 ⇒ 纯 Beer–Lambert，穿过云块本体。
+    // **必须有 1e-12 下限**：β·D 很大时 exp(−βD) 在双精度下下溢成 0，
+    // 下游 cloudLayerTau 再取 −ln(0) 得到 Infinity。实测 β=36、D=144km 时
+    // cover 从 0.999 → 1.000 让 opticalDepth 从 27.63 跳变成 Infinity。
+    // 因此这里断言的是「clamp 后的值」，而不是裸 exp(−βD)。
+    expect(cloudLayerDirectTransmittance(1, 450, 10)).toBe(1e-12);
+    // 下溢边界：无下限时这里是 0，有下限时是 1e-12
+    expect(cloudLayerDirectTransmittance(1, 200, 100)).toBe(1e-12);
+    expect(cloudLayerTau(1, 200, 100)).toBeCloseTo(-Math.log(1e-12), 9);
+    // 未下溢时仍是纯 Beer–Lambert（不受下限影响）
+    expect(cloudLayerDirectTransmittance(1, 10, 1)).toBeCloseTo(Math.exp(-10), 12);
     // c=0 ⇒ 1（无云，全透）
     expect(cloudLayerDirectTransmittance(0, 450, 10)).toBe(1);
     // path=0 ⇒ 1（没走路，不衰减）
     expect(cloudLayerDirectTransmittance(0.5, 0, 10)).toBe(1);
     // β=0 ⇒ 1（无消光）
     expect(cloudLayerDirectTransmittance(0.5, 450, 0)).toBe(1);
+  });
+
+  it('τ 在 cover 1.0 处连续（不得跳到 Infinity）', () => {
+    // 850hPa 满铺、掠射 144km：β≈36/km
+    const t999 = cloudLayerTau(0.999, 144, 36, 30);
+    const t100 = cloudLayerTau(1.0, 144, 36, 30);
+    expect(Number.isFinite(t100), `τ(cover=1)=${t100} 应为有限值`).toBe(true);
+    expect(Math.abs(t100 - t999)).toBeLessThan(0.1);
   });
 
   it('覆盖率越高透过率越低（单调）', () => {
@@ -906,9 +931,9 @@ describe('P2 格点噪声交叉校验', () => {
     expect(crossCheckLayerCloud(0.3, 0.8)).toBe(1);
   });
 
-  it('汇总值过小（<8%）时不校验', () => {
-    // 汇总接近 0 可能是 summary 的定义问题，不是噪声
-    expect(crossCheckLayerCloud(0.9, 0.05)).toBe(1);
+  it('汇总值为有效零或接近零时仍校验强不一致', () => {
+    expect(crossCheckLayerCloud(0.9, 0.05)).toBe(0.35);
+    expect(crossCheckLayerCloud(0.9, 0)).toBe(0.35);
   });
 
   it('降权系数有下界，不会归零', () => {

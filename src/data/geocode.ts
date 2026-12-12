@@ -11,27 +11,110 @@ export interface Place {
   admin1?: string;
   timezone?: string;
   population?: number;
+  label?: string;
 }
 
 const GEO_BASE = 'https://geocoding-api.open-meteo.com/v1/search';
+const GEO_TIMEOUT_MS = 8_000;
+const GEO_CACHE_MAX = 100;
 const cache = new Map<string, Place[]>();
 
-export async function searchPlaces(query: string, lang = 'zh'): Promise<Place[]> {
-  const q = query.trim();
-  if (!q) return [];
-  const key = `${q}|${lang}`;
+function cacheGetLru(key: string): Place[] | undefined {
   const hit = cache.get(key);
-  if (hit) return hit;
+  if (hit !== undefined) {
+    cache.delete(key);
+    cache.set(key, hit);
+  }
+  return hit;
+}
 
-  const url = `${GEO_BASE}?name=${encodeURIComponent(q)}&count=8&language=${lang}&format=json`;
-  const res = await fetch(url);
+function cacheSetLru(key: string, value: Place[]): void {
+  if (value.length === 0) return; // 不缓存空结果
+  if (cache.has(key)) cache.delete(key);
+  else if (cache.size >= GEO_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+
+async function fetchGeocodeOnce(name: string, lang: string, signal?: AbortSignal): Promise<Place[]> {
+  const params = new URLSearchParams({
+    name,
+    count: '8',
+    language: lang,
+    format: 'json',
+  });
+  const url = `${GEO_BASE}?${params.toString()}`;
+
+  const ac = new AbortController();
+  let timedOut = false;
+  const onAbort = () => ac.abort();
+  if (signal) {
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ac.abort();
+  }, GEO_TIMEOUT_MS);
+
+  let res: Response;
+  try {
+    res = await fetch(url, { headers: { Accept: 'application/json' }, signal: ac.signal });
+  } catch (err) {
+    if (timedOut && !signal?.aborted) {
+      throw new Error('地理编码请求超时');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+
   if (!res.ok) throw new Error(`地理编码失败 (${res.status})`);
   const json = (await res.json()) as { results?: Place[] };
-  const out = (json.results ?? []).map((p) => ({
-    ...p,
-    label: [p.name, p.admin1, p.country].filter(Boolean).join(' · '),
-  })) as Place[];
-  cache.set(key, out);
+  return (json.results ?? [])
+    .filter(
+      (p) =>
+        p != null &&
+        typeof p.name === 'string' &&
+        typeof p.latitude === 'number' &&
+        Number.isFinite(p.latitude) &&
+        Math.abs(p.latitude) <= 90 &&
+        typeof p.longitude === 'number' &&
+        Number.isFinite(p.longitude) &&
+        Math.abs(p.longitude) <= 180,
+    )
+    .map((p) => ({
+      ...p,
+      label: [p.name, p.admin1, p.country].filter(Boolean).join(' · '),
+    }));
+}
+
+export async function searchPlaces(query: string, lang = 'zh', signal?: AbortSignal): Promise<Place[]> {
+  const q = query.trim();
+  if (!q) return [];
+
+  // 纯 ASCII 查询自动使用 language=en 提高英文城市命中率
+  const effectiveLang = /^[\x00-\x7F]+$/.test(q) ? 'en' : lang;
+  const key = `${q}|${effectiveLang}`;
+  const hit = cacheGetLru(key);
+  if (hit) return hit;
+
+  let out = await fetchGeocodeOnce(q, effectiveLang, signal);
+
+  // 中文空结果时去除尾部常见行政后缀（省/市/区/县）回退二次搜索
+  if (out.length === 0 && effectiveLang.startsWith('zh')) {
+    const stripped = q.replace(/[省市区县]+$/, '').trim();
+    if (stripped && stripped !== q) {
+      out = await fetchGeocodeOnce(stripped, effectiveLang, signal);
+    }
+  }
+
+  if (out.length > 0) {
+    cacheSetLru(key, out);
+  }
   return out;
 }
 

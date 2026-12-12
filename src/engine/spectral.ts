@@ -23,16 +23,23 @@ import type { SpectralReport } from './types';
 
 import { clamp } from './astro';
 
+function smooth01(x: number): number {
+  const t = clamp(x, 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
 /**
- * Angström 指数：沙尘（粗颗粒）≈0.6，城市气溶胶 ≈1.3
+ * Angström 指数：沙尘（粗颗粒）≈0.55，细颗粒城市/洁净气溶胶可达 1.6。
  *
- * 规范值域是 0.5–1.5。上一版恒返回 ≤1.45，导致「细颗粒城市气溶胶」
- * 一类永远取不到 1.6 —— 这会把霾的波长选择性低估，进而高估红化。
+ * 引入沙尘绝对浓度平滑权重（dust > 15 µg/m³ 起效），避免极洁净海风/山区
+ * （如 PM=1, DU=3）因微量自然扬尘占比偏高把 Ångström 指数误拉低至 0.55。
  */
 export function angstromFromAod(dust: number, pm25: number): number {
-  // 以 dust/PM2.5 比例推断粗模态占比（沙尘多 → α 小 → 光谱选择性更弱）
-  const coarseRatio = dust > 0 ? clamp(dust / Math.max(pm25, 1), 0, 4) / 4 : 0;
-  return clamp(1.5 - coarseRatio * 0.95, 0.55, 1.5);
+  if (!Number.isFinite(dust) || dust <= 0) return 1.6;
+  const pm = Number.isFinite(pm25) ? Math.max(pm25, 1) : 1;
+  const dustPresence = smooth01((dust - 15) / 35);
+  const coarseRatio = (clamp(dust / pm, 0, 4) / 4) * dustPresence;
+  return clamp(1.6 - coarseRatio * 1.05, 0.55, 1.6);
 }
 
 /**
@@ -41,6 +48,15 @@ export function angstromFromAod(dust: number, pm25: number): number {
  * @param wavelengthNm 目标波长
  */
 export function monochromaticTransmittance(aod: number, wavelengthNm: number, angstrom: number): number {
+  if (
+    !Number.isFinite(wavelengthNm) ||
+    wavelengthNm <= 0 ||
+    !Number.isFinite(aod) ||
+    !Number.isFinite(angstrom)
+  ) {
+    return 1;
+  }
+  if (aod <= 0) return 1;
   const tau = aod * Math.pow(550 / wavelengthNm, angstrom);
   return Math.exp(-tau);
 }
@@ -110,8 +126,9 @@ export function evaluateSpectral(
       : 1;
   const aodEffective = A * hygroscopic * tcwvFactor;
 
-  // 粗模态（沙尘）比例
-  const coarse = clamp(DU / Math.max(PM + DU, 1), 0, 0.9);
+  // 粗模态（沙尘）比例：引入沙尘绝对浓度平滑权重，避免洁净海风/山区微量扬尘被误判为沙尘浑浊
+  const dustPresence = smooth01((DU - 20) / 40);
+  const coarse = clamp(DU / Math.max(PM + DU, 1), 0, 0.9) * dustPresence;
 
   // ── 米氏浑浊惩罚 ───────────────────────────────────────────────
   // 以 AOD_eff 与 PM2.5 双通道取较差者，湿+脏叠加时惩罚更重
@@ -146,7 +163,7 @@ export function evaluateSpectral(
   if (hasAerosol) {
     // 上限只负责表达重霾的渐近压制：0.82 附近进入污烧区，洁净端趋近 1。
     // 天气类型仍可沿用 0.8 的离散标签，但数值不得随标签跨档而跳变。
-    const hazeCap = 0.12 + 0.88 / (1 + Math.exp((A - 0.82) / 0.06));
+    const hazeCap = 0.12 + 0.88 / (1 + Math.exp((aodEffective - 0.82) / 0.06));
     hazePenalty = Math.min(hazePenalty, hazeCap);
   }
 
@@ -169,11 +186,6 @@ export function evaluateSpectral(
     hasAerosol && particulateMeasured && A < 0.18 && VIS > 20 && DU < 40 && PM < 25;
   const cleanEligible = hasAerosol && !crystalEligible && A < 0.28 && VIS > 15;
 
-  const smooth01 = (x: number): number => {
-    const t = clamp(x, 0, 1);
-    return t * t * (3 - 2 * t);
-  };
-
   let saturationGain: number;
   if (!hasAerosol) {
     // 气溶胶数据缺失：给中性值，不加成也不惩罚，绝不容忍"越缺数据越乐观"
@@ -183,12 +195,14 @@ export function evaluateSpectral(
     // 映射到不同公式，导致 AOD=0.18、0.28 以及 RH=80 处出现人为台阶。
     // 标签分档仍保留给 UI，所有进入评分的数值都在这里平滑过渡。
     saturationGain = clamp(1.02 - Math.max(0, A - 0.28) * 0.85, 0.42, 1.06);
+    const particulateBoost = particulateMeasured
+      ? (1 - smooth01((PM - 20) / 40)) * (1 - smooth01((DU - 30) / 60))
+      : 0.4; // 颗粒物缺测时仅允许部分通透增益，禁止拿满水晶天 +0.25
     const cleanBoost =
       0.25 *
       (1 - smooth01((A - 0.12) / 0.22)) *
       smooth01((VIS - 12) / 12) *
-      (1 - smooth01((PM - 20) / 40)) *
-      (1 - smooth01((DU - 30) / 60));
+      particulateBoost;
     saturationGain += cleanBoost;
 
     // 高湿只增强已有的霾/PM 惩罚；用 smoothstep 渐入，不在 RH=80 突然启用。
@@ -269,4 +283,196 @@ export function visibilityFromAod(aod: number, humidity: number): number {
   const sigmaExt = (aod * hygroscopic) / 1.5; // km⁻¹
   const visKm = 3.912 / Math.max(sigmaExt, 0.02);
   return clamp(visKm, 0.3, 60);
+}
+
+// ── CIE 1931 2° 17 波段光谱积分 → D65 Linear sRGB / Gamma sRGB（P1-6）────────
+
+/** 标准 17 波段可见光采样网格（380–700 nm，步长 20 nm） */
+export const SPECTRUM_WAVELENGTHS_NM = [
+  380, 400, 420, 440, 460, 480, 500, 520, 540, 560, 580, 600, 620, 640, 660, 680, 700,
+] as const;
+
+/** CIE 1931 2° 标准观察者配色函数 (x̄, ȳ, z̄) @ 380–700 nm (20 nm 步长) */
+const CIE_1931_2DEG_CMF: ReadonlyArray<readonly [number, number, number]> = [
+  [0.0014, 0.0000, 0.0065], // 380
+  [0.0143, 0.0004, 0.0679], // 400
+  [0.1344, 0.0040, 0.6456], // 420
+  [0.3483, 0.0230, 1.7471], // 440
+  [0.2908, 0.0600, 1.6692], // 460
+  [0.0956, 0.1390, 0.8130], // 480
+  [0.0049, 0.3230, 0.2720], // 500
+  [0.0633, 0.7100, 0.0782], // 520
+  [0.2904, 0.9540, 0.0203], // 540
+  [0.5945, 0.9950, 0.0039], // 560
+  [0.9163, 0.8700, 0.0017], // 580
+  [1.0622, 0.6310, 0.0008], // 600
+  [0.8544, 0.3810, 0.0002], // 620
+  [0.4479, 0.1750, 0.0000], // 640
+  [0.1649, 0.0610, 0.0000], // 660
+  [0.0468, 0.0170, 0.0000], // 680
+  [0.0114, 0.0041, 0.0000], // 700
+];
+
+/** 太阳光球有效黑体温度 (K) */
+const SOLAR_BLACKBODY_K = 5778;
+
+/** 预计算的 17 波段 (S_solar(λ) · x̄, ȳ, z̄) 归一化权重（使全透射 T=1 时 Y=1） */
+const SOLAR_CIE_WEIGHTS: ReadonlyArray<readonly [number, number, number]> = (() => {
+  const c2NmK = 1.4387769e7; // hc / k_B in nm·K
+  const raw: Array<[number, number, number]> = [];
+  let ySum = 0;
+  for (let i = 0; i < SPECTRUM_WAVELENGTHS_NM.length; i++) {
+    const nm = SPECTRUM_WAVELENGTHS_NM[i];
+    const [xb, yb, zb] = CIE_1931_2DEG_CMF[i];
+    const lamUm = nm / 1000;
+    const planck = 1 / (Math.pow(lamUm, 5) * (Math.exp(c2NmK / (nm * SOLAR_BLACKBODY_K)) - 1));
+    const wx = planck * xb;
+    const wy = planck * yb;
+    const wz = planck * zb;
+    raw.push([wx, wy, wz]);
+    ySum += wy;
+  }
+  const invY = ySum > 0 ? 1 / ySum : 1;
+  return raw.map(([wx, wy, wz]) => [wx * invY, wy * invY, wz * invY] as const);
+})();
+
+export interface SpectralSrgbResult {
+  /** D65 线性 sRGB（经保色相去饱和保护，各通道 ≥ 0） */
+  r: number;
+  g: number;
+  b: number;
+  /** CIE Y / BT.709 线性相对亮度 */
+  luminance: number;
+  /** 经 IEC 61966-2-1 gamma 编码的显示 sRGB（各通道 ∈ [0, 1]） */
+  srgb: { r: number; g: number; b: number };
+}
+
+/** 单通道线性光 → IEC 61966-2-1 gamma sRGB（0~1） */
+export function linearToSrgbChannel(c: number): number {
+  if (!Number.isFinite(c) || c <= 0) return 0;
+  if (c >= 1) return 1;
+  return c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+}
+
+/** 线性 RGB → 显示 gamma sRGB（可选 Reinhard 色调映射） */
+export function linearRgbToSrgb(
+  rgb: { r: number; g: number; b: number },
+  toneMap: 'none' | 'reinhard' = 'none',
+): { r: number; g: number; b: number } {
+  const map = (v: number): number => {
+    const x = Number.isFinite(v) && v > 0 ? v : 0;
+    return toneMap === 'reinhard' ? x / (1 + x) : x;
+  };
+  return {
+    r: linearToSrgbChannel(map(rgb.r)),
+    g: linearToSrgbChannel(map(rgb.g)),
+    b: linearToSrgbChannel(map(rgb.b)),
+  };
+}
+
+/** 将任意波长网格上的透过率线性重采样到 17 波段 [380..700nm] */
+function resampleTo17Bands(
+  samples: ArrayLike<number>,
+  wavelengthsNm?: ArrayLike<number>,
+): number[] {
+  const n = samples.length;
+  const out = new Array<number>(SPECTRUM_WAVELENGTHS_NM.length).fill(0);
+  if (n === 0) return out;
+  if (!wavelengthsNm && n === SPECTRUM_WAVELENGTHS_NM.length) {
+    for (let i = 0; i < n; i++) {
+      const v = samples[i];
+      out[i] = Number.isFinite(v) && v > 0 ? v : 0;
+    }
+    return out;
+  }
+  const m = wavelengthsNm ? Math.min(n, wavelengthsNm.length) : n;
+  if (m === 0) return out;
+  const pairs: Array<[number, number]> = [];
+  for (let i = 0; i < m; i++) {
+    const nm = wavelengthsNm
+      ? wavelengthsNm[i]
+      : 380 + (i / Math.max(m - 1, 1)) * (700 - 380);
+    const val = samples[i];
+    if (Number.isFinite(nm) && Number.isFinite(val)) {
+      pairs.push([nm, Math.max(val, 0)]);
+    }
+  }
+  if (!pairs.length) return out;
+  pairs.sort((a, b) => a[0] - b[0]);
+
+  for (let k = 0; k < SPECTRUM_WAVELENGTHS_NM.length; k++) {
+    const target = SPECTRUM_WAVELENGTHS_NM[k];
+    if (target <= pairs[0][0]) {
+      out[k] = pairs[0][1];
+    } else if (target >= pairs[pairs.length - 1][0]) {
+      out[k] = pairs[pairs.length - 1][1];
+    } else {
+      let lo = 0;
+      let hi = pairs.length - 1;
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1;
+        if (pairs[mid][0] <= target) lo = mid;
+        else hi = mid;
+      }
+      const span = pairs[hi][0] - pairs[lo][0];
+      const t = span > 0 ? (target - pairs[lo][0]) / span : 0;
+      out[k] = pairs[lo][1] + (pairs[hi][1] - pairs[lo][1]) * t;
+    }
+  }
+  return out;
+}
+
+/**
+ * 17 波段（380–700nm）透过率光谱 → CIE 1931 2° × 5778K 太阳黑体 → D65 Linear sRGB。
+ *
+ * 对超出 sRGB 色域的负通道采用**等亮度保色相去饱和**（向灰点 (L,L,L) 收缩至 minCh = 0），
+ * 避免生硬 clamp(0) 导致暮光红/紫段色相偏移；同时返回分离的线性亮度与 gamma sRGB。
+ *
+ * @param samples       各波段透过率（默认对应 SPECTRUM_WAVELENGTHS_NM 17 波段）
+ * @param wavelengthsNm 可选波长数组（nm）；提供时自动线性重采样到 17 波段
+ */
+export function spectrumToLinearSrgb(
+  samples: ArrayLike<number>,
+  wavelengthsNm?: ArrayLike<number>,
+): SpectralSrgbResult {
+  const bands = resampleTo17Bands(samples, wavelengthsNm);
+  let X = 0;
+  let Y = 0;
+  let Z = 0;
+  for (let i = 0; i < SOLAR_CIE_WEIGHTS.length; i++) {
+    const t = bands[i];
+    const [wx, wy, wz] = SOLAR_CIE_WEIGHTS[i];
+    X += t * wx;
+    Y += t * wy;
+    Z += t * wz;
+  }
+
+  // IEC 61966-2-1: CIE XYZ → D65 Linear sRGB
+  let r = 3.2406 * X - 1.5372 * Y - 0.4986 * Z;
+  let g = -0.9689 * X + 1.8758 * Y + 0.0415 * Z;
+  let b = 0.0557 * X - 0.2040 * Y + 1.0570 * Z;
+
+  const luminance = Math.max(0.2126 * r + 0.7152 * g + 0.0722 * b, 0);
+  const minCh = Math.min(r, g, b);
+  if (minCh < 0) {
+    if (luminance > 1e-12) {
+      // 保色相、等亮度去饱和：向灰点 (L, L, L) 收缩直到最小通道归零
+      const scale = luminance / (luminance - minCh);
+      r = Math.max(0, luminance + (r - luminance) * scale);
+      g = Math.max(0, luminance + (g - luminance) * scale);
+      b = Math.max(0, luminance + (b - luminance) * scale);
+    } else {
+      r = Math.max(0, r);
+      g = Math.max(0, g);
+      b = Math.max(0, b);
+    }
+  }
+
+  return {
+    r,
+    g,
+    b,
+    luminance,
+    srgb: linearRgbToSrgb({ r, g, b }, 'none'),
+  };
 }

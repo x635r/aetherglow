@@ -8,7 +8,7 @@ import { TacticalCard } from './ui/cards/TacticalCard';
 import { CloudProfileCard } from './ui/cards/CloudProfileCard';
 import { DiagnosticsStudio } from './ui/cards/DiagnosticsStudio';
 import { SkyMapCard } from './ui/cards/SkyMapCard';
-import { GRADE_THEME } from './engine/constants';
+import { R_EFF_KM, VIVIDNESS_CEILING } from './engine/constants';
 import type { ModelId } from './engine/types';
 
 export default function App() {
@@ -19,70 +19,85 @@ export default function App() {
     void load();
   }, [load]);
 
-  const theme = p ? GRADE_THEME[p.grade] : GRADE_THEME.none;
-
+  const sunEventWord = query.mode === 'sunrise' ? '日出' : '日落';
   const promote = (m: ModelId) => setQuery({ primaryModel: m });
 
   return (
-    <div className="grain relative min-h-screen bg-[#04060c] text-slate-100">
-      <Aurora accent={theme.accent} secondary={theme.to} />
-
+    <div className="grain app-shell relative min-h-screen text-[#1C1B19]">
       <TopBar />
 
-      <main className="relative z-10 mx-auto max-w-[1560px] px-3 pb-16 pt-3 sm:px-5 sm:pt-4">
-        {status === 'error' && (
+      <main className="relative z-10 mx-auto max-w-[1440px] px-4 pb-20 pt-5 sm:px-6 sm:pt-6 lg:px-8">
+        {status === 'error' && p != null && (
           <ErrorBanner
             message={error}
-            // **不再 force 绕过缓存**：额度耗尽时 force 只会继续撞 429。
-            // 普通刷新会优先命中（过期但在保留期内的）缓存。
             onRetry={() => load({ force: false })}
             resetAtMs={quotaResetAtMs}
-            hasStaleData={p != null}
+            hasStaleData
           />
         )}
         {status !== 'error' && stale && p != null && (
-          <div className="mb-3 flex flex-wrap items-center gap-2 rounded-2xl border border-sky-400/25 bg-sky-950/20 px-4 py-2.5">
-            <span className="text-[11.5px] font-medium text-sky-200">非实时数据</span>
-            <span className="min-w-0 flex-1 text-[11px] text-sky-300/70 break-anywhere">
-              数据源暂时不可用，当前展示的是 {Math.round((staleAgeMs || 0) / 60000)} 分钟前的缓存。日落后请以实况为准。
+          <div
+            role="status"
+            aria-live="polite"
+            className="mb-4 flex flex-wrap items-center gap-2.5 rounded-[2px] border border-[#274472]/40 bg-[#FAF7F1] px-4 py-2.5 shadow-[0_1px_2px_rgba(28,27,25,0.04)]"
+          >
+            <span className="rounded-[2px] border border-[#274472]/35 bg-[#274472]/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-[#274472]">
+              非实时数据
+            </span>
+            <span className="min-w-0 flex-1 text-[12px] text-[#46433D] break-anywhere">
+              数据源暂时不可用，当前展示的是 {Math.round((staleAgeMs || 0) / 60000)} 分钟前的缓存。{sunEventWord}前后请以实况为准。
             </span>
             <button
               type="button"
               onClick={() => load({ force: true })}
-              className="btn-ghost shrink-0 !border-sky-300/30 !text-sky-200"
+              className="btn-ghost shrink-0 border-[#274472]/40 text-[#274472] hover:border-[#274472] hover:bg-[#274472]/10"
             >
               尝试刷新
             </button>
           </div>
         )}
 
-        {/* Bento Grid：12 列栅格，移动端单列 */}
-        <div className="grid grid-cols-1 gap-3 sm:gap-3.5 lg:grid-cols-12">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
           {p ? (
             <>
-              {/* Row 1: Hero 主卡（全宽） */}
-              <div className="col-span-full xl:col-span-12">
+              <div className="col-span-full">
                 <HeroScore p={p} />
               </div>
 
-              {/* Row 2: 一体化光线追踪工作台 —— 左剖面 8 列 + 右云廓线 4 列。
-                  第四轮重设计：这两张卡展示的是**同一套 10 层等压面数据**，
-                  却被拆成坐标轴正交的两张卡。现在并排等宽对齐，
-                  剖面图上的某层可以直接横向读到右侧的云量与受光率。 */}
+              <SectionHeading
+                chapter="CHAPTER I"
+                plates="PLATE II–III"
+                title="光的路径与云属剖面"
+                caption="从云的高度到地平线的地形遮挡，解析暮光如何穿越大气抵达镜头。"
+              />
               <RayMarchCard />
               <CloudProfileCard p={p} />
 
-              {/* Row 3: 时间轴 7 列 + 战术 5 列 */}
+              <SectionHeading
+                chapter="CHAPTER II"
+                plates="PLATE IV–V"
+                title="时序演化与外拍手账"
+                caption="将分钟级光强演进转译为拍摄时刻、方位角、焦段与曝光手账。"
+              />
               <TimelineCard p={p} />
               <TacticalCard p={p} />
 
-              {/* Row 4: 光谱 / 物理拆解 / 多源一致性 —— 分段切换，渐进披露 */}
+              <SectionHeading
+                chapter="CHAPTER III"
+                plates="PLATE VI–VIII"
+                title="光谱证据与多源观测"
+                caption="保留可追溯的光谱通量、逐层贡献、多数值模式比对与 450 km 极坐标天图。"
+              />
               <DiagnosticsStudio p={p} models={query.models} onPromote={promote} />
-
-              {/* Row 5: 区域热力 + 方法说明 */}
               <SkyMapCard p={p} />
               <MethodCard />
             </>
+          ) : status === 'error' ? (
+            <ErrorEmptyState
+              message={error}
+              resetAtMs={quotaResetAtMs}
+              onRetry={() => load({ force: false })}
+            />
           ) : (
             <LoadingSkeleton />
           )}
@@ -94,46 +109,111 @@ export default function App() {
   );
 }
 
-/** 背景极光场 */
-function Aurora({ accent, secondary }: { accent: string; secondary: string }) {
+function SectionHeading({
+  chapter,
+  plates,
+  title,
+  caption,
+}: {
+  chapter: string;
+  plates: string;
+  title: string;
+  caption: string;
+}) {
   return (
-    <div className="aurora-field" aria-hidden="true">
-      <div
-        className="aurora-blob h-[46vw] w-[46vw] animate-drift"
-        style={{ left: '4%', top: '6%', background: `radial-gradient(circle, ${accent}3a, transparent 68%)` }}
-      />
-      <div
-        className="aurora-blob h-[40vw] w-[52vw] animate-drift"
-        style={{
-          right: '0%',
-          top: '22%',
-          background: `radial-gradient(circle, ${secondary}33, transparent 70%)`,
-          animationDelay: '-9s',
-        }}
-      />
-      <div
-        className="aurora-blob h-[34vw] w-[40vw] animate-drift"
-        style={{
-          left: '32%',
-          bottom: '-4%',
-          background: 'radial-gradient(circle, #1d3b6e2e, transparent 70%)',
-          animationDelay: '-15s',
-        }}
-      />
+    <div className="section-heading col-span-full">
+      <div className="min-w-0">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="section-index">{chapter}</span>
+          <span className="text-[#1C1B19]/30" aria-hidden="true">·</span>
+          <span className="atlas-kicker">{plates}</span>
+        </div>
+        <h2 className="mt-1">{title}</h2>
+        <p>{caption}</p>
+      </div>
+      <span className="section-rule" aria-hidden="true" />
     </div>
   );
 }
 
+/** 首屏初始化失败（status === 'error' && !p）时的独立恢复卡片 */
+function ErrorEmptyState({
+  message,
+  resetAtMs,
+  onRetry,
+}: {
+  message: string | null;
+  resetAtMs?: number;
+  onRetry: () => void;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  const quota = resetAtMs != null && resetAtMs > 0;
+  useEffect(() => {
+    if (!quota) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [quota]);
+
+  const remainMs = quota ? Math.max(0, resetAtMs! - now) : 0;
+  const remainMin = Math.ceil(remainMs / 60000);
+  const recovered = quota && remainMs <= 0;
+
+  return (
+    <section
+      role="alert"
+      className="atlas-plate double-rule-top col-span-full mx-auto my-8 w-full max-w-xl p-6 pt-7 sm:p-8 sm:pt-9"
+    >
+      <div className="atlas-kicker mb-2 text-[#69645B]">
+        {quota ? 'OBSERVATORY NOTICE · RATE LIMIT' : 'OBSERVATORY NOTICE · CONNECTION'}
+      </div>
+      <div className="flex items-start gap-3">
+        <span
+          className={`mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-[2px] border font-mono text-sm font-bold ${
+            quota
+              ? 'border-[#8B5613] bg-[#8B5613]/10 text-[#8B5613]'
+              : 'border-[#A92B3A] bg-[#A92B3A]/10 text-[#A92B3A]'
+          }`}
+        >
+          !
+        </span>
+        <div>
+          <h2 className="bento-title text-[18px] text-[#1C1B19]">
+            {quota ? (recovered ? '数据源额度已恢复' : '数据源额度暂时耗尽') : '暂时无法获取气象场数据'}
+          </h2>
+          <p className="mt-1 text-[13px] leading-relaxed text-[#46433D]">
+            {quota
+              ? recovered
+                ? 'Open-Meteo 的小时额度已重置，点击下方按钮重新拉取预测。'
+                : `Open-Meteo 免费额度（5000 单位/小时）已用尽，约 ${remainMin} 分钟后恢复。单次查询约消耗 106.5 单位（3 模型 × 6 环 × 58 变量）。`
+              : message ?? '网络超时或气象服务暂不可用。'}
+          </p>
+        </div>
+      </div>
+
+      <p className="mt-4 border-t border-[#1C1B19]/[0.12] pt-3 text-[12.5px] leading-relaxed text-[#69645B]">
+        你可以检查网络连接、在顶部切换其他城市或日期（命中本地缓存的站点可直接查看），或在服务恢复后重试。
+      </p>
+
+      <div className="mt-5 flex flex-wrap items-center gap-2.5">
+        <button
+          type="button"
+          onClick={onRetry}
+          disabled={quota && !recovered}
+          className={`btn-ghost font-semibold ${
+            quota
+              ? 'border-[#8B5613] text-[#8B5613] hover:bg-[#8B5613]/10'
+              : 'border-[#A92B3A] text-[#A92B3A] hover:bg-[#A92B3A]/10'
+          }`}
+        >
+          {quota ? (recovered ? '重新拉取' : `${remainMin} 分钟后重试`) : '重新请求'}
+        </button>
+      </div>
+    </section>
+  );
+}
+
 /**
- * 错误横幅。
- *
- * **两种错误必须区别对待**：
- *  · 普通网络错误 → 给「重试」按钮
- *  · 额度耗尽     → **不给**「强制重试」按钮（点了还是 429，只会让用户更困惑），
- *    改为显示恢复倒计时，并把「重试」降级为不绕过缓存的普通刷新
- *
- * 另外：如果已有数据（`hasStaleData`），横幅要说明"下方显示的是旧数据"，
- * 而不是让用户以为页面坏了。
+ * 顶部错误横幅（已有旧数据时展示）。
  */
 function ErrorBanner({
   message,
@@ -146,7 +226,6 @@ function ErrorBanner({
   resetAtMs?: number;
   hasStaleData?: boolean;
 }) {
-  // 倒计时：每秒刷新。额度恢复后按钮自动回到可用状态。
   const [now, setNow] = useState(() => Date.now());
   const quota = resetAtMs != null && resetAtMs > 0;
   useEffect(() => {
@@ -161,21 +240,24 @@ function ErrorBanner({
 
   if (quota) {
     return (
-      <div className="mb-3 flex flex-wrap items-center gap-3 rounded-2xl border border-amber-400/30 bg-amber-950/20 px-4 py-3">
-        <span className="text-[12px] font-medium text-amber-200">
+      <div
+        role="alert"
+        className="mb-4 flex flex-wrap items-center gap-3 rounded-[2px] border border-[#8B5613]/50 bg-[#FAF7F1] px-4 py-3 shadow-[0_1px_2px_rgba(28,27,25,0.04)]"
+      >
+        <span className="rounded-[2px] border border-[#8B5613]/40 bg-[#8B5613]/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-[#8B5613]">
           {recovered ? '额度已恢复' : '数据源额度耗尽'}
         </span>
-        <span className="min-w-0 flex-1 text-[11px] text-amber-200/70 break-anywhere">
+        <span className="min-w-0 flex-1 text-[12px] text-[#46433D] break-anywhere">
           {recovered
             ? 'Open-Meteo 的小时额度已重置，可以重新拉取。'
-            : `Open-Meteo 免费额度（5000 单位/小时）已用尽，约 ${remainMin} 分钟后恢复。本应用单次查询约消耗 112 单位（3 模型 × 6 环 × 62 变量）。`}
+            : `Open-Meteo 免费额度（5000 单位/小时）已用尽，约 ${remainMin} 分钟后恢复。本应用单次查询约消耗 106.5 单位（3 模型 × 6 环 × 58 变量）。`}
           {hasStaleData && ' 下方展示的是最近一次成功获取的数据。'}
         </span>
         <button
           type="button"
           onClick={onRetry}
           disabled={!recovered}
-          className="btn-ghost shrink-0 !border-amber-300/30 !text-amber-200 disabled:cursor-not-allowed disabled:opacity-40"
+          className="btn-ghost shrink-0 border-[#8B5613] text-[#8B5613] hover:bg-[#8B5613]/10 disabled:cursor-not-allowed disabled:opacity-40"
         >
           {recovered ? '重新拉取' : `${remainMin} 分钟后重试`}
         </button>
@@ -184,13 +266,22 @@ function ErrorBanner({
   }
 
   return (
-    <div className="mb-3 flex flex-wrap items-center gap-3 rounded-2xl border border-rose-400/30 bg-rose-950/25 px-4 py-3">
-      <span className="text-[12px] font-medium text-rose-200">数据请求失败</span>
-      <span className="min-w-0 flex-1 text-[11px] text-rose-300/75 break-anywhere">
+    <div
+      role="alert"
+      className="mb-4 flex flex-wrap items-center gap-3 rounded-[2px] border border-[#A92B3A]/50 bg-[#FAF7F1] px-4 py-3 shadow-[0_1px_2px_rgba(28,27,25,0.04)]"
+    >
+      <span className="rounded-[2px] border border-[#A92B3A]/40 bg-[#A92B3A]/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-[#A92B3A]">
+        数据请求失败
+      </span>
+      <span className="min-w-0 flex-1 text-[12px] text-[#46433D] break-anywhere">
         {message ?? '未知错误'}
         {hasStaleData && ' · 下方展示的是最近一次成功获取的数据'}
       </span>
-      <button type="button" onClick={onRetry} className="btn-ghost shrink-0 !border-rose-300/30 !text-rose-200">
+      <button
+        type="button"
+        onClick={onRetry}
+        className="btn-ghost shrink-0 border-[#A92B3A] text-[#A92B3A] hover:bg-[#A92B3A]/10"
+      >
         重试
       </button>
     </div>
@@ -201,28 +292,32 @@ function LoadingSkeleton() {
   return (
     <>
       <div className="col-span-full">
-        <div className="glass skeleton-sweep h-[280px] sm:h-[300px]" />
+        <div className="atlas-plate skeleton-sweep h-[300px] sm:h-[340px]" />
       </div>
       <div className="col-span-full xl:col-span-8">
-        <div className="glass skeleton-sweep h-[420px]" />
+        <div className="atlas-plate skeleton-sweep h-[420px]" />
       </div>
       <div className="col-span-full xl:col-span-4">
-        <div className="glass skeleton-sweep h-[420px]" />
+        <div className="atlas-plate skeleton-sweep h-[420px]" />
       </div>
       {Array.from({ length: 4 }).map((_, i) => (
         <div key={i} className="col-span-full sm:col-span-6 xl:col-span-3">
-          <div className="glass skeleton-sweep h-[260px]" />
+          <div className="atlas-plate skeleton-sweep h-[240px]" />
         </div>
       ))}
-      <div className="col-span-full flex items-center justify-center gap-2 py-6 text-[11.5px] text-slate-500">
-        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
-        正在建立光路网格并拉取 3 源等压面场…
+      <div
+        role="status"
+        aria-live="polite"
+        className="col-span-full flex items-center justify-center gap-2.5 py-6 text-[12px] text-[#46433D]"
+      >
+        <span className="h-2 w-2 animate-pulse rounded-full bg-[#B23A1A]" />
+        <span className="font-mono tracking-[0.04em]">正在建立三维光路网格并同步 3 源等压面气象场…</span>
       </div>
     </>
   );
 }
 
-/** 方法论说明卡：把物理管线坦白地讲清楚 */
+/** 方法论说明卡：占满整宽，把物理管线坦白地讲清楚 */
 function MethodCard() {
   const steps = useMemo(
     () => [
@@ -239,7 +334,7 @@ function MethodCard() {
       {
         n: '03',
         t: '曲率切线光追',
-        d: 'H_ray = H + d·tanα + d²/(2·7435km)。地形高于光线即归零；沿途云量按 Beer–Lambert 累加 τ；跌破海平面即晨昏线。',
+        d: `H_ray = H + d·tanα + d²/(2·${R_EFF_KM}km)。地形高于光线即归零；沿途云量按 Beer–Lambert 累加 τ；跌破海平面即晨昏线。`,
       },
       {
         n: '04',
@@ -249,41 +344,42 @@ function MethodCard() {
       {
         n: '05',
         t: '综合量化',
-        d: '逐层「质量 × 受光 × 透过 × 可见」按角色并集合成 × 晨昏辉光 × 光谱增益 → 鲜艳度 0–2.5+，并输出起烧/峰值/二烧时间轴。',
+        d: `逐层「质量 × 受光 × 透过 × 可见」按角色并集合成 × 晨昏辉光 × 光谱增益 → 鲜艳度标尺 0–${VIVIDNESS_CEILING.toFixed(1)}（显示上限），并输出起烧/峰值/二烧时间轴。`,
       },
     ],
     [],
   );
 
   return (
-    <section className="glass col-span-full xl:col-span-8 p-4 sm:p-5">
-      <div className="flex items-start justify-between gap-3">
+    <section className="atlas-plate method-card col-span-full w-full p-5 sm:p-6">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#1C1B19]/15 pb-3.5">
         <div>
-          <h2 className="bento-title">物理管线 · 五步</h2>
-          <p className="mt-1 text-[11px] leading-snug text-slate-400/80">
-            所有颜色与分数都由光路积分导出 —— 没有「高中低云加权」这类经验公式。
+          <div className="atlas-kicker">APPENDIX · RADIATIVE TRANSFER PIPELINE</div>
+          <h2 className="bento-title mt-1 text-[17px]">物理管线 · 五步方法论</h2>
+          <p className="mt-1 text-[12.5px] leading-snug text-[#46433D]">
+            所有颜色与分数均由三维光路积分导出 —— 不采用「高中低云经验加权」。
           </p>
         </div>
-        <span className="num shrink-0 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-[11px] text-slate-400">
-          R_eff 7435km
+        <span className="num shrink-0 rounded-[2px] border border-[#1C1B19]/25 bg-[#EDE7DC] px-2.5 py-1 text-[11.5px] font-medium text-[#1C1B19]">
+          R_eff {R_EFF_KM} km
         </span>
       </div>
-      <div className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {steps.map((s) => (
-          <div key={s.n} className="rounded-xl border border-white/[0.07] bg-white/[0.022] p-2.5">
-            <div className="flex items-center gap-1.5">
-              <span className="num text-[11px] font-bold text-amber-300/80">{s.n}</span>
-              <span className="text-[11px] font-semibold text-slate-200">{s.t}</span>
+          <div key={s.n} className="rounded-[2px] border border-[#1C1B19]/15 bg-[#F6F2EA] p-3">
+            <div className="flex items-center gap-2 border-b border-[#1C1B19]/10 pb-1.5">
+              <span className="num text-[11.5px] font-semibold text-[#B23A1A]">{s.n}</span>
+              <span className="font-serif text-[13.5px] font-semibold text-[#1C1B19]">{s.t}</span>
             </div>
-            <p className="mt-1 text-[11px] leading-relaxed text-slate-400/85 break-anywhere">{s.d}</p>
+            <p className="mt-2 text-[12px] leading-relaxed text-[#46433D] break-anywhere">{s.d}</p>
           </div>
         ))}
-        <div className="rounded-xl border border-amber-300/20 bg-amber-300/[0.05] p-2.5">
-          <div className="flex items-center gap-1.5">
-            <span className="text-[11px] font-bold text-amber-300">★</span>
-            <span className="text-[11px] font-semibold text-amber-100">紫霞二烧</span>
+        <div className="rounded-[2px] border border-[#B23A1A]/35 bg-[#B23A1A]/[0.06] p-3">
+          <div className="flex items-center gap-2 border-b border-[#B23A1A]/20 pb-1.5">
+            <span className="font-mono text-[11.5px] font-bold text-[#B23A1A]">★</span>
+            <span className="font-serif text-[13.5px] font-semibold text-[#1C1B19]">紫霞二烧</span>
           </div>
-          <p className="mt-1 text-[11px] leading-relaxed text-amber-100/70 break-anywhere">
+          <p className="mt-2 text-[12px] leading-relaxed text-[#46433D] break-anywhere">
             9.2km 卷云在太阳 α≈−3° 时仍处半受光（地影线低于云层），叠加高层散射尾 → 紫红余晖。不是特判，是几何必然。
           </p>
         </div>
@@ -294,13 +390,15 @@ function MethodCard() {
 
 function Footer() {
   return (
-    <footer className="mt-8 flex flex-col items-center gap-1.5 text-center">
-      <div className="divider w-full max-w-3xl" />
-      <p className="text-[11px] text-slate-500">
-        数据：Open-Meteo（ECMWF IFS / NOAA GFS / DWD ICON）· CAMS 气溶胶 · Copernicus DEM 高程
+    <footer className="double-rule-top mt-12 pt-5 text-center">
+      <div className="atlas-kicker text-[#69645B]">
+        COLOPHON · AETHERGLOW METEOROLOGICAL TWILIGHT ATLAS
+      </div>
+      <p className="mt-2 text-[12px] text-[#46433D]">
+        数据来源：Open-Meteo（ECMWF IFS / NOAA GFS / DWD ICON）· CAMS 气溶胶 · Copernicus DEM 高程
       </p>
-      <p className="text-[11px] text-slate-400">
-        AetherGlow 穹霞 · 免 Key 物理预测引擎 · 结果仅供摄影决策参考，不构成气象预报
+      <p className="mt-1 text-[11.5px] text-[#69645B]">
+        AetherGlow 穹霞 · 免 Key 物理预测引擎 · 结果仅供摄影观测决策参考，不构成官方气象预报
       </p>
     </footer>
   );

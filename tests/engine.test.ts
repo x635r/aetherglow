@@ -170,7 +170,7 @@ describe('spectral / CAMS', () => {
 
   it('沙尘主导时标记 dusty', () => {
     const s = evaluateSpectral(0.5, 30, 600, 40, 12);
-    expect(['dusty', 'hazy', 'normal']).toContain(s.tone);
+    expect(s.tone).toBe('dusty');
   });
 
   it('能见度反演随 AOD 增大而下降', () => {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { QUICK_CITIES, searchPlaces, type Place } from '../data/geocode';
 import { MODEL_META } from '../data/openMeteo';
 import { useStore, todayISO } from '../state/store';
@@ -6,274 +6,314 @@ import type { ModelId, SunMode } from '../engine/types';
 import { Dot, Segmented } from './primitives';
 
 export function TopBar() {
-  const { query, setQuery, setPoint, toggleModel, load, status, fromCache, lastLoadedAt, tzName, bundle } = useStore();
+  const { query, setQuery, setPoint, toggleModel, load, status, fromCache, lastLoadedAt, tzName, bundle, quotaResetAtMs } = useStore();
   const [searchOpen, setSearchOpen] = useState(false);
   const [q, setQ] = useState('');
   const [results, setResults] = useState<Place[]>([]);
   const [searching, setSearching] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
   const boxRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverId = useId();
+
+  const inQuotaCooldown = quotaResetAtMs != null && quotaResetAtMs > now;
 
   useEffect(() => {
-    const onDoc = (e: MouseEvent) => {
-      if (boxRef.current && !boxRef.current.contains(e.target as Node)) setSearchOpen(false);
+    if (quotaResetAtMs == null || quotaResetAtMs <= Date.now()) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [quotaResetAtMs]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const box = boxRef.current;
+    const onDocMouseDown = (e: MouseEvent) => {
+      if (!box) return;
+      const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+      if (path.includes(box) || box.contains(e.target as Node)) return;
+      setSearchOpen(false);
     };
-    document.addEventListener('mousedown', onDoc);
-    return () => document.removeEventListener('mousedown', onDoc);
-  }, []);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSearchOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    const onFocusOut = (e: FocusEvent) => {
+      if (!box) return;
+      const next = e.relatedTarget as Node | null;
+      if (next && !box.contains(next)) {
+        setSearchOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    box?.addEventListener('focusout', onFocusOut);
+    return () => {
+      document.removeEventListener('mousedown', onDocMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+      box?.removeEventListener('focusout', onFocusOut);
+    };
+  }, [searchOpen]);
 
   useEffect(() => {
     if (!q.trim()) {
       setResults([]);
+      setSearching(false);
       return;
     }
-    // **竞态守卫**（P2 修复）：快速输入时，先发的慢请求可能后到，
-    // 把新搜索词的结果覆盖成旧词的。cancelled 标记丢弃过期响应。
-    let cancelled = false;
-    const t = setTimeout(async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      if (controller.signal.aborted) return;
       setSearching(true);
       try {
-        const found = await searchPlaces(q);
-        if (!cancelled) setResults(found);
+        const found = await searchPlaces(q, 'zh', controller.signal);
+        if (!controller.signal.aborted) setResults(found);
       } catch {
-        if (!cancelled) setResults([]);
+        if (!controller.signal.aborted) setResults([]);
       } finally {
-        if (!cancelled) setSearching(false);
+        if (!controller.signal.aborted) setSearching(false);
       }
     }, 420);
     return () => {
-      cancelled = true;
-      clearTimeout(t);
+      controller.abort();
+      clearTimeout(timer);
     };
   }, [q]);
 
-  const pick = (p: Place) => {
-    setPoint({ lat: p.latitude, lon: p.longitude }, p.name);
+  const pick = (place: Place) => {
+    setPoint({ lat: place.latitude, lon: place.longitude }, place.name);
     setSearchOpen(false);
     setQ('');
     setResults([]);
+    triggerRef.current?.focus();
   };
 
   const statusColor =
-    status === 'loading' ? '#ffb340' : status === 'error' ? '#ff4d6d' : status === 'ready' ? '#38e8d0' : '#66748a';
+    status === 'loading'
+      ? '#8B5613'
+      : status === 'error'
+        ? '#A92B3A'
+        : status === 'ready'
+          ? '#236B5E'
+          : '#69645B';
+
+  const statusText =
+    status === 'loading'
+      ? '正在同步气象场'
+      : status === 'error'
+        ? '数据请求失败'
+        : status === 'ready'
+          ? fromCache
+            ? '缓存数据'
+            : '实时数据'
+          : '等待初始化';
+
+  const remainMin = inQuotaCooldown && quotaResetAtMs != null ? Math.ceil((quotaResetAtMs - now) / 60000) : 0;
 
   return (
-    <header className="sticky top-0 z-40 border-b border-white/[0.07] bg-[#04060c]/72 backdrop-blur-2xl">
-      <div className="mx-auto max-w-[1560px] px-3 py-2 sm:px-5 sm:py-3">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 sm:gap-3">
-          {/* 品牌 */}
-          <div className="flex items-center gap-2.5">
-            <BrandMark />
-            <div className="leading-none">
-              <div className="font-display text-[15px] font-bold tracking-[0.06em] text-slate-50">
-                AETHERGLOW
-                <span className="ml-1.5 text-[11px] font-medium tracking-[0.22em] text-amber-300/80">穹霞</span>
+    <header className="observatory-topbar double-rule-bottom relative z-40 md:sticky md:top-0">
+      <div className="mx-auto max-w-[1440px] px-4 sm:px-6 lg:px-8">
+        {/* Classical Gazette Masthead */}
+        <div className="flex min-h-[54px] items-center justify-between gap-3 py-2">
+          <div className="flex min-w-0 items-center gap-3">
+            <img
+              src="/illustrations/observatory-emblem.webp"
+              alt=""
+              width={44}
+              height={44}
+              className="h-11 w-11 shrink-0 object-contain mix-blend-multiply"
+            />
+            <div className="min-w-0">
+              <div className="brand-wordmark truncate">
+                AetherGlow <span>穹霞</span>
               </div>
-              <div className="mt-1 text-[11px] font-medium uppercase tracking-[0.18em] text-slate-500">
-                Ray-Marched Twilight Engine
-              </div>
+              <div className="brand-subtitle hidden sm:block">METEOROLOGICAL TWILIGHT ATLAS</div>
             </div>
           </div>
 
-          {/* 移动端把模式切换紧贴品牌，减少一整行高度 */}
-          <div className="ml-auto sm:hidden">
+          <div className="flex shrink-0 items-center gap-3.5">
+            <div
+              role="status"
+              aria-live="polite"
+              className="hidden items-center gap-2 text-[12px] text-[#46433D] md:flex"
+            >
+              <Dot color={statusColor} pulse={status === 'loading'} />
+              <span className="font-medium">{statusText}</span>
+              {lastLoadedAt && (
+                <span className="num text-[#69645B]">
+                  / {new Date(lastLoadedAt).toLocaleTimeString('zh-CN', { hour12: false })}
+                </span>
+              )}
+            </div>
             <Segmented<SunMode>
               size="sm"
               ariaLabel="选择朝霞或晚霞"
               value={query.mode}
-              onChange={(m) => setQuery({ mode: m })}
+              onChange={(mode) => setQuery({ mode })}
               options={[
                 { value: 'sunrise', label: '朝霞' },
                 { value: 'sunset', label: '晚霞' },
               ]}
             />
           </div>
+        </div>
 
-          <div className="hidden h-8 w-px bg-white/10 lg:block" />
-
-          {/* 搜索 / 城市 */}
-          <div className="relative order-3 w-full sm:order-none sm:w-auto" ref={boxRef}>
+        {/* Compact Hairline Control Strip */}
+        <div className="control-deck flex flex-wrap items-center gap-2 border-t border-[#1C1B19]/15 py-2.5">
+          <div className="relative w-full sm:w-auto" ref={boxRef}>
             <button
+              ref={triggerRef}
               type="button"
-              onClick={() => setSearchOpen((v) => !v)}
-              className="btn-ghost w-full justify-between sm:w-auto sm:min-w-[210px]"
+              onClick={() => setSearchOpen((open) => !open)}
+              className="location-button w-full sm:w-[210px] lg:w-[264px]"
               aria-expanded={searchOpen}
+              aria-haspopup="dialog"
+              aria-controls={popoverId}
             >
-              <span className="flex min-w-0 items-center gap-2">
-                <PinIcon />
-                <span className="truncate text-[12.5px]">{query.label}</span>
-              </span>
-              <span className="num ml-2 shrink-0 text-[11px] text-slate-500">
+              <PinIcon />
+              <span className="min-w-0 flex-1 truncate text-left font-medium">{query.label}</span>
+              <span className="num hidden shrink-0 text-[11px] text-[#69645B] lg:inline">
                 {query.point.lat.toFixed(2)}, {query.point.lon.toFixed(2)}
               </span>
+              <ChevronDownIcon />
             </button>
 
             {searchOpen && (
-              <div className="absolute left-0 top-full z-50 mt-2 w-full min-w-[320px] rounded-2xl border border-white/12 bg-[#080c16]/97 p-3 shadow-2xl backdrop-blur-2xl sm:w-[380px]">
+              <div
+                id={popoverId}
+                role="dialog"
+                aria-label="选择观测地点"
+                className="search-popover absolute left-0 top-full z-50 mt-2 max-h-[min(75dvh,540px)] w-[min(388px,calc(100vw-32px))] overflow-y-auto p-3"
+              >
                 <input
                   autoFocus
                   value={q}
-                  onChange={(e) => setQ(e.target.value)}
-                  placeholder="搜索城市 / 地名（中英文均可）"
-                  className="w-full rounded-xl border border-white/12 bg-white/[0.04] px-3 py-2 text-[13px] text-slate-100 placeholder:text-slate-500 focus:border-amber-300/45 focus:outline-none"
+                  onChange={(event) => setQ(event.target.value)}
+                  placeholder="搜索城市或地名"
+                  aria-label="搜索城市或地名"
+                  className="field-input w-full"
                 />
-                <div className="mt-2.5 max-h-52 overflow-y-auto">
-                  {searching && <div className="px-2 py-2 text-[12px] text-slate-500">检索中…</div>}
-                  {!searching && q.trim() && results.length === 0 && (
-                    <div className="px-2 py-2 text-[12px] text-slate-500">无匹配结果</div>
-                  )}
-                  {results.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => pick(p)}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-white/[0.07]"
-                    >
+                <div className="mt-2 max-h-52 overflow-y-auto">
+                  <div role="status" aria-live="polite">
+                    {searching && <div className="px-2 py-2 text-[12px] text-[#69645B]">检索中…</div>}
+                    {!searching && q.trim() && results.length === 0 && (
+                      <div className="px-2 py-2 text-[12px] text-[#69645B]">无匹配结果</div>
+                    )}
+                  </div>
+                  {results.map((place) => (
+                    <button key={place.id} type="button" onClick={() => pick(place)} className="search-result">
                       <span className="min-w-0">
-                        <span className="block truncate text-[13px] text-slate-100">{p.name}</span>
-                        <span className="block truncate text-[11px] text-slate-500">
-                          {[p.admin1, p.country].filter(Boolean).join(' · ')}
+                        <span className="block truncate text-[13px] font-medium text-[#1C1B19]">{place.name}</span>
+                        <span className="block truncate text-[11.5px] text-[#69645B]">
+                          {[place.admin1, place.country].filter(Boolean).join(' · ')}
                         </span>
                       </span>
-                      <span className="num shrink-0 text-[11px] text-slate-500">
-                        {p.latitude.toFixed(2)}, {p.longitude.toFixed(2)}
+                      <span className="num shrink-0 text-[11px] text-[#69645B]">
+                        {place.latitude.toFixed(2)}, {place.longitude.toFixed(2)}
                       </span>
                     </button>
                   ))}
                 </div>
-
-                <div className="mt-2.5 border-t border-white/8 pt-2.5">
-                  <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-500">
-                    快捷城市
-                  </div>
+                <div className="mt-2 border-t border-[#1C1B19]/[0.12] pt-2.5">
+                  <div className="atlas-kicker mb-1.5">快捷城市</div>
                   <div className="flex flex-wrap gap-1.5">
-                    {QUICK_CITIES.map((c) => (
+                    {QUICK_CITIES.map((city) => (
                       <button
-                        key={c.en}
+                        key={city.en}
                         type="button"
                         onClick={() => {
-                          setPoint({ lat: c.lat, lon: c.lon }, c.name);
+                          setPoint({ lat: city.lat, lon: city.lon }, city.name);
                           setSearchOpen(false);
+                          triggerRef.current?.focus();
                         }}
-                        className="chip hover:border-amber-300/40 hover:text-amber-200"
+                        className="chip"
                       >
-                        {c.name}
+                        {city.name}
                       </button>
                     ))}
                   </div>
                 </div>
-
-                {/* 定位后要关闭下拉（P2 修复）：上一版漏了 setSearchOpen(false)，
-                    面板会一直悬停遮挡主卡片 */}
                 <CoordPicker
                   onApply={(lat, lon) => {
                     setPoint({ lat, lon }, `${lat.toFixed(3)}, ${lon.toFixed(3)}`);
                     setSearchOpen(false);
+                    triggerRef.current?.focus();
                   }}
                 />
               </div>
             )}
           </div>
 
-          <div className="ml-auto flex flex-wrap items-center gap-2">
-            {/* 日期 */}
-            <div className="flex items-center gap-1.5">
-              <input
-                type="date"
-                value={query.dateISO}
-                min={todayISO(-7)}
-                max={todayISO(15)}
-                onChange={(e) => e.target.value && setQuery({ dateISO: e.target.value })}
-                className="rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[11.5px] text-slate-200 focus:border-amber-300/45 focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => setQuery({ dateISO: todayISO() })}
-                className="chip hover:text-amber-200"
-                title="回到今天"
-              >
-                今天
-              </button>
-            </div>
+          <div className="flex items-center gap-1.5">
+            <input
+              type="date"
+              value={query.dateISO}
+              min={todayISO(-7)}
+              max={todayISO(14)}
+              onChange={(event) => event.target.value && setQuery({ dateISO: event.target.value })}
+              className="date-input"
+              aria-label="预测日期"
+            />
+            <button
+              type="button"
+              onClick={() => setQuery({ dateISO: todayISO() })}
+              className="quiet-button"
+              title="回到今天"
+            >
+              今天
+            </button>
+          </div>
 
-            {/* 朝/晚霞（桌面端；移动端已放在品牌行） */}
-            <div className="hidden sm:block">
-              <Segmented<SunMode>
-                ariaLabel="选择朝霞或晚霞"
-                value={query.mode}
-                onChange={(m) => setQuery({ mode: m })}
-                options={[
-                  { value: 'sunrise', label: '朝霞' },
-                  { value: 'sunset', label: '晚霞' },
-                ]}
-              />
-            </div>
-
-            {/* 数据源。
-                **移动端也要能用**（P2 修复）：上一版 `hidden md:flex`
-                把三个模型开关和强制刷新在 <768px 完全隐藏，
-                手机/平板竖屏用户既不能切模型也不能手动刷新。
-                现在只是换行，不隐藏。 */}
-            <div className="flex flex-wrap items-center gap-1">
-              {(['ecmwf', 'gfs', 'icon'] as ModelId[]).map((m) => {
-                const on = query.models.includes(m);
-                return (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => toggleModel(m)}
-                    className="chip"
-                    data-active={on}
-                    title={`${MODEL_META[m].label}${query.primaryModel === m ? '（主源）' : ''}`}
-                    style={on ? { background: `linear-gradient(135deg, ${MODEL_META[m].color}dd, ${MODEL_META[m].color})` } : undefined}
-                  >
-                    <Dot color={on ? '#0a0d14' : MODEL_META[m].color} />
-                    {MODEL_META[m].short}
-                  </button>
-                );
-              })}
-              <button
-                type="button"
-                onClick={() => load({ force: true })}
-                className="btn-ghost !px-2.5 !py-1.5"
-                title="强制刷新（跳过缓存）"
-                disabled={status === 'loading'}
-              >
-                <RefreshIcon spinning={status === 'loading'} />
-              </button>
-            </div>
+          <div className="source-switch ml-auto flex flex-wrap items-center gap-1" aria-label="气象模型">
+            <span className="mr-1 hidden font-mono text-[11px] uppercase tracking-[0.12em] text-[#69645B] lg:inline">
+              模型
+            </span>
+            {(['ecmwf', 'gfs', 'icon'] as ModelId[]).map((model) => {
+              const active = query.models.includes(model);
+              return (
+                <button
+                  key={model}
+                  type="button"
+                  onClick={() => toggleModel(model)}
+                  className="source-button"
+                  data-active={active}
+                  title={`${MODEL_META[model].label}${query.primaryModel === model ? '（主源）' : ''}`}
+                  aria-pressed={active}
+                >
+                  <Dot color={active ? MODEL_META[model].color : '#7C766C'} />
+                  {MODEL_META[model].short}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => load({ force: true })}
+              className="refresh-button"
+              title={inQuotaCooldown ? `额度冷却中，约 ${remainMin} 分钟后恢复` : '强制刷新（跳过缓存）'}
+              disabled={status === 'loading' || inQuotaCooldown}
+            >
+              <RefreshIcon spinning={status === 'loading'} />
+              <span className="sr-only">刷新数据</span>
+            </button>
           </div>
         </div>
 
-        {/* 状态条 */}
-        <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-500 sm:text-[11px]">
-          <span className="flex items-center gap-1.5">
-            <Dot color={statusColor} pulse={status === 'loading'} />
-            {status === 'loading'
-              ? '正在拉取等压面场与气溶胶…'
-              : status === 'error'
-                ? '数据请求失败'
-                : status === 'ready'
-                  ? fromCache
-                    ? '缓存命中 · Edge/Local'
-                    : '实时数据已同步'
-                  : '待初始化'}
-          </span>
+        {/* Mobile Status Line */}
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center gap-x-2 pb-3 text-[11.5px] text-[#46433D] md:hidden"
+        >
+          <Dot color={statusColor} pulse={status === 'loading'} />
+          <span>{statusText}</span>
           {bundle && (
-            <>
-              <span className="hidden sm:inline">·</span>
-              <span className="hidden sm:inline">
-                光路环 {bundle.terrain.length} 点 · {query.models.length} 源
-              </span>
-              <span className="hidden md:inline">·</span>
-              <span className="hidden md:inline">时区 {tzName}</span>
-            </>
+            <span className="num text-[#69645B]">
+              · {bundle.terrain.length} 环 / {query.models.length} 源
+            </span>
           )}
-          {lastLoadedAt && (
-            <>
-              <span>·</span>
-              <span>{new Date(lastLoadedAt).toLocaleTimeString('zh-CN', { hour12: false })}</span>
-            </>
-          )}
+          <span className="hidden text-[#69645B] sm:inline">· {tzName}</span>
         </div>
       </div>
     </header>
@@ -283,33 +323,43 @@ export function TopBar() {
 function CoordPicker({ onApply }: { onApply: (lat: number, lon: number) => void }) {
   const [lat, setLat] = useState('39.9042');
   const [lon, setLon] = useState('116.4074');
-  const ok = Math.abs(Number(lat)) <= 90 && Math.abs(Number(lon)) <= 180 && lat !== '' && lon !== '';
+  const latTrim = lat.trim();
+  const lonTrim = lon.trim();
+  const latNum = Number(latTrim);
+  const lonNum = Number(lonTrim);
+  const ok =
+    latTrim !== '' &&
+    lonTrim !== '' &&
+    Number.isFinite(latNum) &&
+    Number.isFinite(lonNum) &&
+    Math.abs(latNum) <= 90 &&
+    Math.abs(lonNum) <= 180;
 
   return (
-    <div className="mt-2.5 border-t border-white/8 pt-2.5">
-      <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-500">
-        任意经纬度拾取
-      </div>
+    <div className="mt-2.5 border-t border-[#1C1B19]/[0.12] pt-2.5">
+      <div className="atlas-kicker mb-1.5">任意经纬度</div>
       <div className="flex items-center gap-1.5">
         <input
           value={lat}
-          onChange={(e) => setLat(e.target.value)}
+          onChange={(event) => setLat(event.target.value)}
           inputMode="decimal"
           placeholder="纬度"
-          className="num w-full rounded-lg border border-white/12 bg-white/[0.04] px-2 py-1.5 text-[11.5px] focus:border-amber-300/45 focus:outline-none"
+          aria-label="纬度"
+          className="field-input num w-full flex-1"
         />
         <input
           value={lon}
-          onChange={(e) => setLon(e.target.value)}
+          onChange={(event) => setLon(event.target.value)}
           inputMode="decimal"
           placeholder="经度"
-          className="num w-full rounded-lg border border-white/12 bg-white/[0.04] px-2 py-1.5 text-[11.5px] focus:border-amber-300/45 focus:outline-none"
+          aria-label="经度"
+          className="field-input num w-full flex-1"
         />
         <button
           type="button"
           disabled={!ok}
-          onClick={() => onApply(Number(lat), Number(lon))}
-          className="btn-ghost shrink-0 !px-2.5 !py-1.5 !text-[11px]"
+          onClick={() => ok && onApply(latNum, lonNum)}
+          className="quiet-button shrink-0 disabled:cursor-not-allowed disabled:opacity-40"
         >
           定位
         </button>
@@ -318,31 +368,35 @@ function CoordPicker({ onApply }: { onApply: (lat: number, lon: number) => void 
   );
 }
 
-function BrandMark() {
+function PinIcon() {
   return (
-    <div className="relative grid h-9 w-9 shrink-0 place-items-center">
-      <div className="absolute inset-0 rounded-xl bg-gradient-to-br from-amber-300/85 via-orange-500/70 to-fuchsia-600/55 blur-[9px] opacity-70" />
-      <svg viewBox="0 0 32 32" className="relative h-9 w-9">
-        <defs>
-          <linearGradient id="bm" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stopColor="#fff2cc" />
-            <stop offset="0.45" stopColor="#ffb340" />
-            <stop offset="1" stopColor="#ff4d6d" />
-          </linearGradient>
-        </defs>
-        <circle cx="16" cy="16.5" r="7.2" fill="url(#bm)" />
-        <path d="M3 23.5 Q16 18.5 29 23.5" stroke="url(#bm)" strokeWidth="1.8" fill="none" strokeLinecap="round" opacity="0.85" />
-        <path d="M5 27 Q16 23.5 27 27" stroke="url(#bm)" strokeWidth="1.3" fill="none" strokeLinecap="round" opacity="0.45" />
-      </svg>
-    </div>
+    <svg
+      viewBox="0 0 16 16"
+      className="h-4 w-4 shrink-0 text-[#B23A1A]"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      aria-hidden="true"
+    >
+      <path d="M8 14.5s5-4.6 5-8.2A5 5 0 0 0 3 6.3c0 3.6 5 8.2 5 8.2Z" />
+      <circle cx="8" cy="6.2" r="1.8" />
+    </svg>
   );
 }
 
-function PinIcon() {
+function ChevronDownIcon() {
   return (
-    <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 shrink-0 text-amber-300/85" fill="none" stroke="currentColor" strokeWidth="1.4">
-      <path d="M8 14.5s5-4.6 5-8.2A5 5 0 0 0 3 6.3c0 3.6 5 8.2 5 8.2Z" />
-      <circle cx="8" cy="6.2" r="1.8" />
+    <svg
+      viewBox="0 0 14 14"
+      className="h-3.5 w-3.5 shrink-0 text-[#69645B]"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3.5 5.25L7 8.75l3.5-3.5" />
     </svg>
   );
 }
@@ -351,11 +405,12 @@ function RefreshIcon({ spinning }: { spinning: boolean }) {
   return (
     <svg
       viewBox="0 0 16 16"
-      className={`h-3.5 w-3.5 ${spinning ? 'animate-spin' : ''}`}
+      className={`h-4 w-4 ${spinning ? 'animate-spin' : ''}`}
       fill="none"
       stroke="currentColor"
       strokeWidth="1.5"
       strokeLinecap="round"
+      aria-hidden="true"
     >
       <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9" />
       <path d="M13.5 1.8v3.1h-3.1" />

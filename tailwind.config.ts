@@ -5,27 +5,51 @@ export default {
   theme: {
     extend: {
       colors: {
-        abyss: '#04060c',
-        ink: '#080b14',
-        slate: { 950: '#0b0f1a' },
-        glow: {
-          gold: '#ffb340',
-          amber: '#ff7a18',
-          ember: '#ff4d2d',
-          rose: '#ff3d6e',
-          violet: '#a855f7',
-          cyan: '#38e8d0',
-          ice: '#7dd3fc',
+        paper: {
+          ground: '#F6F2EA',
+          vellum: '#FAF7F1',
+          limestone: '#EDE7DC',
+          inset: '#E5DED0',
+        },
+        ink: {
+          primary: '#1C1B19',
+          secondary: '#46433D',
+          muted: '#69645B',
+        },
+        pigment: {
+          vermilion: '#B23A1A',
+          ochre: '#8B5613',
+          ultramarine: '#274472',
+          verdigris: '#236B5E',
+          crimson: '#A92B3A',
         },
       },
       fontFamily: {
-        display: ['"Chakra Petch"', '"Orbitron"', 'system-ui', 'sans-serif'],
-        sans: ['"Inter"', '"Noto Sans SC"', 'system-ui', 'sans-serif'],
-        mono: ['"JetBrains Mono"', '"SF Mono"', 'ui-monospace', 'monospace'],
-      },
-      boxShadow: {
-        glass: '0 1px 0 0 rgba(255,255,255,0.06) inset, 0 24px 60px -24px rgba(0,0,0,0.85)',
-        ember: '0 0 60px -12px rgba(255,122,24,0.55)',
+        serif: [
+          "'Iowan Old Style'",
+          "'Palatino Linotype'",
+          "'Songti SC'",
+          "'STSong'",
+          "'Noto Serif CJK SC'",
+          'Georgia',
+          'serif',
+        ],
+        sans: [
+          "'PingFang SC'",
+          "'Hiragino Sans GB'",
+          "'Noto Sans SC'",
+          "'Inter'",
+          'system-ui',
+          '-apple-system',
+          'sans-serif',
+        ],
+        mono: [
+          "'JetBrains Mono'",
+          "'SFMono-Regular'",
+          "'Cascadia Code'",
+          'ui-monospace',
+          'monospace',
+        ],
       },
       backdropBlur: { xs: '2px' },
       animation: {

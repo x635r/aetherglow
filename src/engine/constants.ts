@@ -4,6 +4,8 @@
  * 所有长度单位统一为 km，角度单位为度，时间单位为毫秒 (Unix epoch)。
  */
 
+import type { SunMode } from './types';
+
 /** 地球平均半径 (IUGG) */
 export const EARTH_RADIUS_KM = 6371.0088;
 
@@ -60,9 +62,20 @@ export const LEVEL_BY_KEY: Record<LevelKey, (typeof PRESSURE_LEVELS)[number]> = 
   PRESSURE_LEVELS.map((l) => [l.key, l]),
 ) as Record<LevelKey, (typeof PRESSURE_LEVELS)[number]>;
 
-/** 时间轴：日出/日落前后 → (-20min, +40min) */
+/** 时间轴基准边界（晚霞：-20min ~ +40min；朝霞对称翻转见 timelineBounds） */
 export const TIMELINE_START_MIN = -20;
 export const TIMELINE_END_MIN = 40;
+
+/**
+ * 按朝霞/晚霞模式返回对称时间轴边界（相对事件时刻的分钟偏移）。
+ *  · sunset : [-20, +40] min（日落后暮光与二烧）
+ *  · sunrise: [-40, +20] min（日出前暮光与二烧）
+ */
+export function timelineBounds(mode: SunMode): { startMin: number; endMin: number } {
+  return mode === 'sunrise'
+    ? { startMin: -TIMELINE_END_MIN, endMin: -TIMELINE_START_MIN }
+    : { startMin: TIMELINE_START_MIN, endMin: TIMELINE_END_MIN };
+}
 
 /**
  * 太阳高度角 → 霞光阶段权重节点（必须按高度角**升序**排列）。
@@ -105,7 +118,7 @@ export const STAGE_KNOTS: Array<[number, number]> = [
  *   1.5–2.0 优质 | 2.0–2.5 世纪大烧
  *
  * 注意 SunsetBot 的「微烧」从 0.001 起，且**没有独立的"无烧"档** ——
- * 它的尺度上 0 以下不存在。我们把 <0.001 归为「无烧」以覆盖真正的零贡献场景，
+ * 我们把 <0.03 归为「无烧」以覆盖近零贡献场景，
  * 这是唯一的偏离，已在文档中说明。
  *
  * 另外「世纪大烧」(>1.5) 在本引擎当前数据模型下物理不可达

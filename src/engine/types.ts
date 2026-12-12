@@ -1,4 +1,5 @@
 import type { GradeKey, LevelKey } from './constants';
+import type { RadiativeGeometry, SpectrumSample } from './optics';
 
 export type ModelId = 'ecmwf' | 'gfs' | 'icon';
 export type SunMode = 'sunrise' | 'sunset';
@@ -241,7 +242,7 @@ export interface RingReport {
   /** 是否被远山遮挡 */
   terrainBlocked: boolean;
   terrainElevationM: number;
-  /** 该环处太阳光线的几何高度（m，对黄金层） */
+  /** 该环处太阳光线的几何高度（m，对主导活跃层；无活跃层时回退 600hPa） */
   rayHeightM: number;
   precipitation: number;
   score: number;
@@ -312,7 +313,7 @@ export interface TimelineReport {
   peakScore: number;
   /** 二烧（紫霞）概率 0~1 */
   afterglowProbability: number;
-  afterglowWindow: { fromMin: number; toMin: number };
+  afterglowWindow: { fromMin: number; toMin: number } | null;
   afterglowPeakVividness: number;
 }
 
@@ -380,25 +381,18 @@ export interface SunsetPredictionOutput {
   grade: GradeKey;
   gradeLabel: string;
   gradeEn: string;
-  /** 置信度 0~1（= 多模型一致性 × 数据完整度） */
+  /** 主源完整度 × 交叉验证覆盖因子 × 模型一致性因子 */
   confidence: number;
-  /**
-   * 综合不确定性 0~1 = `0.8·模型分歧 + 0.6·(1−数据完整度)`。
-   *
-   * **不是**分歧度本身：完整度不足也会推高它。UI 若要展示「模型分歧」，
-   * 必须用 `modelDisagreement`，否则会与置信度公式里的系数对不上
-   * （线上实测：页面显示分歧 38%，但置信度 74% 对应的是 47.5%）。
-   */
+  /** 综合不确定性：模型分歧、主源缺测和缺少交叉验证的显式组合 */
   uncertainty: number;
-  /**
-   * 纯模型分歧度 0~1（峰值极差 /（极差 + 0.55），仅在 ≥2 个云量完整度
-   * 合格的模型之间计算）。无可比模型时为 0，此时由 `confidence` 的
-   * 完整度因子单独表达不确定性。
-   */
+  /** 仅在至少两个事件窗云量完整度合格的模型间计算；不可比较不等于一致 */
   modelDisagreement: number;
-  /** 数据完整度 0~1（云场 / 气溶胶 / 能见度 / 地形 的加权覆盖率） */
+  /** 主源数据完整度；为兼容旧调用保留 completeness 别名 */
   completeness: number;
-  /** 多模型一致性 0~1（纯峰值收敛度，不含数据完整度） */
+  primaryCompleteness: number;
+  /** 除主源外可做有效比较的模型覆盖比例；单源恒为 0 */
+  modelCoverage: number;
+  /** 多模型一致性；单源为中性 0.5，不进入置信度奖励 */
   modelAgreement: number;
 
   // ── 几何 ────────────────────────────────────
@@ -455,6 +449,10 @@ export interface SunsetPredictionOutput {
     ringScores: number[];
     /** 主源的整场 COT 标定乘子（截面图需与主评分同源） */
     cotFactor: number;
+    /** 峰值帧 Path 1 / Path 2 共用的代表云块几何 */
+    radiativeGeometry: RadiativeGeometry;
+    /** 由相同样本函数生成的 380–780nm 实际到达光谱 */
+    spectrum: SpectrumSample;
     layerDebug: Array<{
       key: LevelKey;
       cover: number;

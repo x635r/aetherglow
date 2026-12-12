@@ -25,7 +25,7 @@
  *   高空卷云在地影线以下仍被散射光照亮的紫色余晖。
  */
 
-import { clamp, toRad } from './astro';
+import { apparentAltitudeDeg, clamp, toRad } from './astro';
 import { EARTH_RADIUS_KM, R_EFF_KM } from './constants';
 
 /** Rayleigh 标高 (km) */
@@ -84,8 +84,9 @@ export function cloudHorizonDipDeg(Hm: number): number {
 /** 地影顶面高度 (m)：低于此高度的云在 α 时已进入地球阴影。 */
 export function earthShadowHeightM(alphaDeg: number): number {
   if (alphaDeg >= 0) return 0;
+  if (alphaDeg <= -20) return 1e9; // -20° 时地影顶已超 400km，防止 cos 过零溢出或负值
   // 反解 α = −dip(H) （不含折射余量，折射余量在 litFactor 里作为软边界）
-  const dipRad = toRad(Math.abs(alphaDeg));
+  const dipRad = toRad(-alphaDeg);
   const h = EARTH_RADIUS_KM * (1 / Math.cos(dipRad) - 1);
   return h * 1000;
 }
@@ -109,20 +110,23 @@ export function earthShadowHeightM(alphaDeg: number): number {
  *  等效于把有效软边界拉宽到约 ±1.5°，并把散射尾的 e 折深度放大到 6km 量级。
  */
 export function cloudLitFactor(Hm: number, alphaDeg: number, role: 'low' | 'mid' | 'golden' | 'high' = 'golden'): number {
+  if (alphaDeg <= -20) return 0;
   const shadowM = earthShadowHeightM(alphaDeg);
-  const margin = Hm - shadowM;
+  // α ≥ 0 时全大气位于地影之上：固定地影软边界为 320m 并让裕度随 α 单调递增，
+  // 确保跨 α = 0 连续且 α ≥ 0 时严格单调不减趋近 1（消除旧版 tan(α) 导致太阳越高越暗）。
+  const margin = alphaDeg >= 0 ? Hm + alphaDeg * 2000 : Hm - shadowM;
 
-  // 软边界：太阳视直径 + 折射 ≈ 0.9°，折合约 0.9° 的几何高度差。
-  // 取 max(320m, |tanα|·30000) 让它在低角度时自然扩展到 1–2km。
-  const softM = Math.max(320, Math.abs(Math.tan(toRad(alphaDeg))) * 30000);
+  // 软边界仅对 α < 0 的地影过渡随 |tan(α)| 展宽；α ≥ 0 保持 320m 常数。
+  const softM = Math.max(320, Math.abs(Math.tan(toRad(Math.min(alphaDeg, 0)))) * 36000);
   const direct = 1 / (1 + Math.exp(-margin / softM));
 
   // 上层大气散射尾：地影线以下仍有可观的散射照明（紫光/余晖的来源）。
-  // 只对高云与黄金层生效；e 折深度按云高放大（越高的云被照得越久）。
-  if (alphaDeg < -1 && (role === 'high' || role === 'golden')) {
+  // 使用平滑斜坡（−0.5° → −1.5°）渐入，消除旧版 α = −1° 处的 +25.5% 阶跃。
+  if (alphaDeg < -0.5 && (role === 'high' || role === 'golden')) {
     const depth = Math.max(0, -margin);
     const scale = role === 'high' ? 9000 : 5000;
-    const tail = (role === 'high' ? 0.55 : 0.40) * Math.exp(-depth / scale);
+    const tailBlend = smoothRamp(-alphaDeg - 0.5, 1.0);
+    const tail = (role === 'high' ? 0.55 : 0.40) * Math.exp(-depth / scale) * tailBlend;
     return clamp(Math.max(direct, tail), 0, 1);
   }
   return clamp(direct, 0, 1);
@@ -205,34 +209,33 @@ export function beamTangentHeightM(cloudMslM: number, alphaDeg: number): number 
  * 只做 ② 会在太阳高挂时也给出巨大气柱。两者相乘才是对的。
  */
 export function beamAirmass(cloudMslM: number, alphaDeg: number, scaleHeightKm: number): number {
+  const H = Math.max(scaleHeightKm, 0.1);
   const tangentM = beamTangentHeightM(cloudMslM, alphaDeg);
-  const hKm = Math.max(tangentM, 0) / 1000;
+  const tangentKm = tangentM / 1000;
+  // Chapman 切线气柱系数：Rayleigh(8km)≈38.21，Aerosol(1.5km)≈88.24
+  const chapmanHorizon = Math.sqrt((Math.PI * R_EFF_KM) / (2 * H));
 
-  // 切点落到地面以下：光束已被地球本体遮挡，但**不能返回常数**。
-  //
-  // 上一版 `if (tangentM <= 0) return 220` 在这里制造了 5.8 倍的硬台阶：
-  // 4200m 云在 α=−1.90° 时 h_t=112m、m=37.5；α 再降 0.1° 到 −2.00°
-  // 使 h_t=−330m，气柱质量瞬间跳到 220 —— 时间曲线上每隔一帧就出现一次
-  // 「太阳更低、天空反而更亮」的锯齿，且整段暮光被压成同一个数。
-  //
-  // 正确做法：让切点高度继续下降（等效为光束在地面以下"虚拟"传播），
-  // 指数式继续增长。用 |h_t| 作为衰减深度的度量，在 h_t=0 处恰好给出
-  // 38·e⁰ = 38，与 α≥0 分支的 Kasten–Young 在 α=0 的 37.9 严格衔接。
-  // 深度上限取 2 个标高，避免 α 很深时 exp 溢出成 Infinity。
-  const depthKm = Math.min(-hKm, 2 * scaleHeightKm);
-  if (tangentM <= 0) return 38 * Math.exp(depthKm / scaleHeightKm);
-
-  // 沿切点的相对气柱。系数 38 与 Kasten–Young 在 α=0 处的 38 精确相等，
-  // 所以 α 穿过地平线时**天然连续、且全局单调**，不需要任何分段拼接。
-  // （这与 Skyglow 的 `m_ray = 38.0 * exp(-h_t / 7.5)` 完全一致，
-  //   两个独立实现收敛到同一个常数，是它可靠的一个旁证。）
-  const grazing = 38 * Math.exp(-hKm / scaleHeightKm);
-
+  // 正仰角（α ≥ 0）优先走正仰角分支：即使云底在海平面或贴地（tangentM === 0），
+  // 也应按 Kasten–Young 随仰角单调下降，而非误入负仰角地平切线分支。
   if (alphaDeg >= 0) {
-    // 太阳在地平线以上：用 Kasten–Young 更准；它在 α→0 时正是 38
-    return kastenYoungAirmass(alphaDeg) * Math.exp(-hKm / scaleHeightKm);
+    const hKm = Math.max(tangentKm, 0);
+    // 在 α = 0 处以 chapmanHorizon / KY(0) 缩放 Kasten–Young，确保跨 α = 0 严格 C0 连续；
+    // 高仰角时按 exp(-α/5) 平滑退回标准 Kasten–Young。
+    const ky0 = kastenYoungAirmass(0);
+    const scale = chapmanHorizon / ky0;
+    const ky = kastenYoungAirmass(alphaDeg);
+    const blend = Math.exp(-alphaDeg / 5);
+    const m = ky * (1 + (scale - 1) * blend);
+    return m * Math.exp(-hKm / H);
   }
-  return grazing;
+
+  // α < 0 且切点落到地面以下：使用未钳位的 -tangentKm 计算虚拟地下深度，
+  // 保证深暮光气柱随太阳下沉单调增长且在 h_t = 0 处严格连续。
+  if (tangentM <= 0) {
+    const depthKm = Math.min(-tangentKm, 2 * H);
+    return Math.min(chapmanHorizon * Math.exp(depthKm / H), 380);
+  }
+  return chapmanHorizon * Math.exp(-tangentKm / H);
 }
 
 /**
@@ -246,15 +249,16 @@ export function slantAirmass(
   stepKm = 2,
 ): number {
   let integral = 0;
-  let prev = rayHeightFn(0);
+  // rayHeightFn 返回米 (m)，统一换算为千米 (km) 后再与 scaleHeightKm / stepKm 积分
+  let prevKm = rayHeightFn(0) / 1000;
   for (let d = stepKm; d <= maxDistKm; d += stepKm) {
-    const h = rayHeightFn(d);
-    if (h <= 0) break;
-    const rho0 = Math.exp(-Math.max(prev, 0) / scaleHeightKm);
-    const rho1 = Math.exp(-Math.max(h, 0) / scaleHeightKm);
-    const ds = Math.hypot(stepKm, h - prev);
+    const hKm = rayHeightFn(d) / 1000;
+    if (hKm <= 0) break;
+    const rho0 = Math.exp(-Math.max(prevKm, 0) / scaleHeightKm);
+    const rho1 = Math.exp(-Math.max(hKm, 0) / scaleHeightKm);
+    const ds = Math.hypot(stepKm, hKm - prevKm);
     integral += ((rho0 + rho1) / 2) * ds;
-    prev = h;
+    prevKm = hKm;
   }
   return integral / scaleHeightKm;
 }
@@ -462,7 +466,14 @@ export function cloudLayerDirectTransmittance(
   const c = clamp(cover01, 0, 1);
   if (c <= 0 || betaPerKm <= 0) return 1;
   if (pathKm <= 0) return 1;
-  if (c >= 1) return Math.exp(-betaPerKm * pathKm);
+  // 满云分支必须与下面两支共用同一个 1e-12 下限。
+  //
+  // 只用 `Math.exp(-βD)` 的问题是：β=36/km、D=144km 时 exp(−5186) 在双精度下
+  // 直接下溢成 0，`cloudLayerTau` 再取 −ln(0) 得到 Infinity。实测 cover 从
+  // 0.999 → 1.000 时 opticalDepth 从 27.63 跳变到 Infinity —— 恰好落在
+  // 「模式报 100% 云量」这个最常见的边界上。物理上 τ 应当是有限大值
+  // （−ln(1e-12) = 27.63），不是无穷。
+  if (c >= 1) return clamp(Math.exp(-betaPerKm * pathKm), 1e-12, 1);
 
   const L = Math.max(elementKm, 1e-3);
   if (pathKm <= L) {
@@ -698,23 +709,37 @@ export const LEVEL_MICROPHYSICS: Record<string, { lwpGm2: number; reffUm: number
  * @param rh     该层相对湿度 %（冰云需要 RH 高；RH 很低说明只是干空气）
  * @returns 光学厚度的乘子（1 = 完全水云，<1 = 偏冰云更透明）
  */
-export function cloudPhaseTauFactor(tempC: number | undefined, rh: number | undefined): number {
-  if (tempC == null) return 1;
+export function cloudPhaseTauFactor(
+  tempC: number | undefined,
+  rh: number | undefined,
+  baseReffUm = 10,
+): number {
+  if (tempC == null || !Number.isFinite(tempC)) return 1;
 
-  // 相态混合比例：0 = 全水，1 = 全冰。以 −12°C 为中心，跨度 ±8°C。
-  // （纯净水在 −38°C 仍可过冷，但气象尺度上 −12°C 以上基本是液态、
-  //   −20°C 以下在模式里通常按冰处理。）
-  const iceFrac = clamp((-(tempC) - 12) / 16, 0, 1);
+  // 相态混合比例：0 = 全水，1 = 全冰。以 −12°C 为中心，跨度 ±8°C（−4°C → 0，−20°C → 1）。
+  const iceFrac = clamp((-tempC - 4) / 16, 0, 1);
 
-  // RH 修正：冰云要求接近饱和。RH<60% 时基本不可能有可观冰晶，
-  // 此时高云量更可能是模式的分层误差，不应该额外放大它的"画布"作用。
-  const rhFactor = rh == null ? 1 : clamp((rh - 55) / 30, 0.35, 1);
+  // RH 修正：仅衰减冰相透明化增益；低湿时退回 1（不额外压低液水云光学厚度）。
+  const rhConfidence = rh == null ? 1 : clamp((rh - 50) / 30, 0, 1);
+  const effectiveIceFrac = iceFrac * rhConfidence;
 
-  // 冰/水混合物的有效半径介于两者之间；τ 与 r_eff 反比
-  // 取 r_ice/r_water ≈ 2.2 → 全冰时 τ 降到 1/2.2 ≈ 0.45
-  const mixedFactor = 1 - iceFrac * (1 - 1 / 2.2);
-
-  return mixedFactor * rhFactor;
+  // 目标有效半径：从**该层静态基准**向冰晶典型半径过渡。
+  //
+  // **不能写死 10µm 起点**（曾经的 bug）：400/300/250/200hPa 的
+  // `LEVEL_MICROPHYSICS[k].reffUm` 已经是 22–30µm —— 那本来就是冰晶值，
+  // 因为卷云只可能是冰云。若仍按「水 10µm → 冰 22µm」插值，这些层的
+  // target 反而**小于** base，比值 > 1，等于宣告「冰云比水云更厚」：
+  //   300hPa base=26 → target=22 → factor=1.18（τ 0.87→1.02）
+  //   250hPa base=30 → target=22 → factor=1.36（τ 0.40→0.55）
+  // 这与函数自己声明的契约（`<1 = 偏冰云更透明`）和
+  // 「冰云是画布、水云是灰幕」的领域共识完全相反。
+  //
+  // 正确形式：以 baseReffUm 为起点，按冰相比例向 ICE_REFF_UM 过渡。
+  // 由于卷云层 base ≥ ICE_REFF_UM，这些层在任意温度下 factor 都 ≤ 1；
+  // 低层（base=10µm）仍能获得完整的 10→22µm 透明化增益。
+  const ICE_REFF_UM = 22;
+  const targetReffUm = Math.max(baseReffUm, baseReffUm + effectiveIceFrac * (ICE_REFF_UM - baseReffUm));
+  return clamp(baseReffUm / targetReffUm, 0.45, 1);
 }
 
 /** 云层全满时的光学厚度 τ_full = 3·LWP/(2·ρ_w·r_eff) */
@@ -857,30 +882,154 @@ export function ozoneShellAirmass(cloudMslM: number, alphaDeg: number): number {
   const shellThicknessKm = z2 - z1; // 10 km
   const r0 = EARTH_RADIUS_KM + Math.max(cloudMslM, 0) / 1000;
 
-  // 光线碰撞参数。α ≥ 0 时是真正的几何（仰角决定不变量）；
-  // α < 0 时光线已被地球本体遮挡，但云层仍在（更高处的）阳光里 ——
-  // 此时用切点高度定义 b，保证「太阳越低 → 路径越长」的单调性。
-  const tangentM = beamTangentHeightM(cloudMslM, alphaDeg);
-  const rTangent = EARTH_RADIUS_KM + Math.max(tangentM, 0) / 1000;
-  // 仰角余弦：elev ≥ 0 用 cos(α)；elev < 0 时改成切点几何
-  const b = alphaDeg >= 0 ? r0 * Math.cos(toRad(clamp(alphaDeg, 0, 90))) : rTangent;
-
   /** 碰撞参数为 b 的光线在半径 r 处的单侧弦长 */
-  const chordKm = (rKm: number): number => {
+  const chordKm = (rKm: number, b: number): number => {
     const d = rKm * rKm - b * b;
     return d > 0 ? Math.sqrt(d) : 0;
   };
 
-  const pathKm = Math.abs(chordKm(EARTH_RADIUS_KM + z2) - chordKm(EARTH_RADIUS_KM + z1));
-  // 光线完全在壳层之下（α 很负、云极低）时 pathKm→0；此时仍有一次
-  // 垂直穿越，取下限 1 由 clamp 保证。
-  return clamp(pathKm / shellThicknessKm, 1, 60);
+  const singlePassAt = (b: number): number =>
+    Math.abs(chordKm(EARTH_RADIUS_KM + z2, b) - chordKm(EARTH_RADIUS_KM + z1, b)) / shellThicknessKm;
+
+  if (alphaDeg >= 0) {
+    const b = r0 * Math.cos(toRad(clamp(alphaDeg, 0, 90)));
+    return clamp(singlePassAt(b), 1, 60);
+  }
+
+  // α < 0：以 α = 0 处单程斜程 mHorizon 为起点，随 |α| 增大平滑单调增至双程掠射极值
+  const mHorizon = singlePassAt(r0);
+  const mGrazingMax = Math.min(2 * singlePassAt(EARTH_RADIUS_KM + z1), 40);
+  const t = clamp(-alphaDeg / 6, 0, 1); // 0° → -6° 平滑增至双程掠射上限
+  const smooth = t * t * (3 - 2 * t);
+  return clamp(mHorizon + (mGrazingMax - mHorizon) * smooth, 1, 60);
 }
 
 /**
  * 直射太阳光到达目标云层后的 RGB 透过率（0~1）。
  * 三通道分开积分 → 色相与饱和度是算出来的，不是配出来的。
  */
+export interface RadiativeGeometry {
+  sunAltitudeDeg: number;
+  cloudMslM: number;
+  groundMslM: number;
+  ringKm: number;
+  observerMslM: number;
+  aod: number;
+  angstrom: number;
+  humidity: number;
+  ozoneColumnDu: number;
+}
+
+export interface SpectrumSample {
+  wavelengthsNm: number[];
+  direct: number[];
+  view: number[];
+  observed: number[];
+}
+
+/**
+ * 两高度间斜程子气柱质量：沿线段做 C∞ 指数大气路径积分，
+ * 并以较低端点处的曲率地平线气柱（beamAirmass(..., 0, H)）做平滑封顶，
+ * 消除近水平视线在 |Δz| 处的阶跃与远距发散。
+ */
+function subColAirmass(z1Km: number, z2Km: number, H: number, distKm: number): number {
+  const dz = Math.abs(z2Km - z1Km);
+  const zMid = 0.5 * (z1Km + z2Km);
+  const pathKm = Math.hypot(distKm, dz);
+  const raw = dz < 1e-4
+    ? (pathKm / H) * Math.exp(-zMid / H)
+    : (pathKm / dz) * Math.abs(Math.exp(-z1Km / H) - Math.exp(-z2Km / H));
+  return Math.min(raw, beamAirmass(Math.min(z1Km, z2Km) * 1000, 0, H));
+}
+
+function computeViewPathAirmasses(geometry: RadiativeGeometry): {
+  elevationDeg: number;
+  rayAirmass: number;
+  aerAirmass: number;
+  o3Airmass: number;
+  hygro: number;
+} {
+  const dropM = curvatureDropM(geometry.ringKm);
+  const dhKm = (geometry.cloudMslM - dropM - geometry.observerMslM) / 1000;
+  const elevationDeg = (Math.atan2(dhKm, Math.max(geometry.ringKm, 1e-3)) * 180) / Math.PI;
+  const distKm = Math.max(geometry.ringKm, 0);
+
+  const z1Msl = Math.max(geometry.observerMslM, 0) / 1000;
+  const z2Msl = Math.max(geometry.cloudMslM, 0) / 1000;
+  // 气溶胶标高相对地面（AGL），与 Path 1 (directBeamAirmass) 口径一致
+  const groundM = Math.max(geometry.groundMslM ?? 0, 0);
+  const z1Agl = Math.max(geometry.observerMslM - groundM, 0) / 1000;
+  const z2Agl = Math.max(geometry.cloudMslM - groundM, 0) / 1000;
+
+  const rayAirmass = subColAirmass(z1Msl, z2Msl, H_RAYLEIGH, distKm);
+  const aerAirmass = subColAirmass(z1Agl, z2Agl, H_AEROSOL, distKm);
+  const o3Airmass = 0.1 * rayAirmass;
+  const hygro = 1 + Math.pow(clamp((geometry.humidity - 55) / 45, 0, 1), 2) * 1.15;
+  return { elevationDeg, rayAirmass, aerAirmass, o3Airmass, hygro };
+}
+
+function transmittanceFromAirmasses(
+  nm: number,
+  rayAirmass: number,
+  aerAirmass: number,
+  o3Airmass: number,
+  aod: number,
+  angstrom: number,
+  hygro: number,
+  tauO3Base: number,
+): number {
+  const lam = nm / 550;
+  const tauRay = TAU_R550 * Math.pow(lam, -4) * rayAirmass;
+  const tauAer = aod * hygro * Math.pow(lam, -angstrom) * aerAirmass;
+  const tauO3 = tauO3Base * ozoneExtinctionRel(nm) * o3Airmass;
+  return Math.exp(-(tauRay + tauAer + tauO3));
+}
+
+export function directSunTransmittanceAt(nm: number, geometry: RadiativeGeometry): number {
+  const { rayleigh, aerosol } = directBeamAirmass(
+    geometry.cloudMslM,
+    geometry.sunAltitudeDeg,
+    900,
+    geometry.groundMslM,
+  );
+  const o3Airmass = ozoneShellAirmass(geometry.cloudMslM, geometry.sunAltitudeDeg);
+  const hygro = 1 + Math.pow(clamp((geometry.humidity - 55) / 45, 0, 1), 2) * 1.15;
+  const tauO3Base = tauO3FromColumn(geometry.ozoneColumnDu);
+  return transmittanceFromAirmasses(nm, rayleigh, aerosol, o3Airmass, geometry.aod, geometry.angstrom, hygro, tauO3Base);
+}
+
+export function viewPathTransmittanceAt(nm: number, geometry: RadiativeGeometry): number {
+  const { rayAirmass, aerAirmass, o3Airmass, hygro } = computeViewPathAirmasses(geometry);
+  const tauO3Base = tauO3FromColumn(geometry.ozoneColumnDu);
+  return transmittanceFromAirmasses(nm, rayAirmass, aerAirmass, o3Airmass, geometry.aod, geometry.angstrom, hygro, tauO3Base);
+}
+
+/** 主评分与光谱图的唯一逐波长入口；observed = Path 1 × Path 2。 */
+export function sampleSpectrum(geometry: RadiativeGeometry, wavelengthsNm: number[]): SpectrumSample {
+  const { rayleigh, aerosol } = directBeamAirmass(
+    geometry.cloudMslM,
+    geometry.sunAltitudeDeg,
+    900,
+    geometry.groundMslM,
+  );
+  const o3Direct = ozoneShellAirmass(geometry.cloudMslM, geometry.sunAltitudeDeg);
+  const viewAir = computeViewPathAirmasses(geometry);
+  const tauO3Base = tauO3FromColumn(geometry.ozoneColumnDu);
+
+  const direct = wavelengthsNm.map((nm) =>
+    transmittanceFromAirmasses(nm, rayleigh, aerosol, o3Direct, geometry.aod, geometry.angstrom, viewAir.hygro, tauO3Base),
+  );
+  const view = wavelengthsNm.map((nm) =>
+    transmittanceFromAirmasses(nm, viewAir.rayAirmass, viewAir.aerAirmass, viewAir.o3Airmass, geometry.aod, geometry.angstrom, viewAir.hygro, tauO3Base),
+  );
+  return {
+    wavelengthsNm: [...wavelengthsNm],
+    direct,
+    view,
+    observed: wavelengthsNm.map((_, i) => direct[i] * view[i]),
+  };
+}
+
 export function directSunRgb(
   alphaDeg: number,
   cloudMslM: number,
@@ -896,26 +1045,12 @@ export function directSunRgb(
   groundElevationM = 0,
 ): { rgb: RgbColor; rayleighAirmass: number; aerosolAirmass: number; rangeKm: number } {
   const { rayleigh, aerosol, rangeKm } = directBeamAirmass(cloudMslM, alphaDeg, 900, groundElevationM);
-  const hygro = 1 + Math.pow(clamp((rh - 55) / 45, 0, 1), 2) * 1.15;
-  const tauO3Vert = tauO3FromColumn(ozoneColumnDu);
-  // 臭氧走**自己的**球壳弦长几何，不跟 Rayleigh 共用气柱。
-  // 必须传 (云高, 太阳高度角) —— 上一版只传切点高度，而切点高度在
-  // α ≥ 0 时恒等于云高，导致气团不随太阳角变化（第七轮 P0-01）。
   const o3Airmass = ozoneShellAirmass(cloudMslM, alphaDeg);
-
+  const hygro = 1 + Math.pow(clamp((rh - 55) / 45, 0, 1), 2) * 1.15;
+  const tauO3Base = tauO3FromColumn(ozoneColumnDu);
   const rgb: RgbColor = { r: 0, g: 0, b: 0 };
   for (const ch of ['r', 'g', 'b'] as const) {
-    const lam = LAMBDA[ch] / 550;
-    const tauRay = TAU_R550 * Math.pow(lam, -4) * rayleigh;
-    const tauAer = aod * hygro * Math.pow(lam, -angstrom) * aerosol;
-    // 臭氧 Chappuis：与 Rayleigh 分开计算。
-    //
-    // **物理方向（别写反）**：Chappuis 带在 575–620nm（红黄区）吸收最强，
-    // 在 465nm 几乎为零。所以臭氧增多吃掉的正是**红光**，使蓝紫相对占比升高、
-    // r/b 变小。这与 Rayleigh 的"吃蓝"方向相反，所以两者在暮光里是竞争关系 ——
-    // 也正是真实暮光在"金橙 ↔ 品红/蓝紫"两种色相间摆动的物理原因。
-    const tauO3 = tauO3Vert * ozoneExtinctionRel(LAMBDA[ch]) * o3Airmass;
-    rgb[ch] = Math.exp(-(tauRay + tauAer + tauO3));
+    rgb[ch] = transmittanceFromAirmasses(LAMBDA[ch], rayleigh, aerosol, o3Airmass, aod, angstrom, hygro, tauO3Base);
   }
   return { rgb, rayleighAirmass: rayleigh, aerosolAirmass: aerosol, rangeKm };
 }
@@ -986,59 +1121,19 @@ export function viewPathRgb(
   angstrom: number,
   rh = 55,
   ozoneColumnDu = OZONE_REFERENCE_DU,
+  groundMslM = 0,
 ): { rgb: RgbColor; elevationDeg: number; airmass: number } {
-  // 视线仰角：**必须扣掉地球曲率下沉**，否则 280km 外会少算 5.3km 落差。
-  //
-  // 并且**保留负仰角**：上一版写 `Math.max(cloudMslM - observerM, 0)`，
-  // 使 elevationDeg 恒 ≥ 0，负仰角分支成为 100% 死代码 —— 而负仰角正是
-  // 高山俯视云海、航拍看脚下云层的真实几何。
-  const dropM = curvatureDropM(distKm);
-  const dhKm = (cloudMslM - dropM - observerM) / 1000;
-  const elevationDeg = (Math.atan2(dhKm, Math.max(distKm, 1e-3)) * 180) / Math.PI;
-
-  // 视线气柱：Kasten–Young 在仰角 ≥ 0 成立。
-  //
-  // **负仰角绝不能"衰减消光"**：仰角越负说明视线越往下扎进低层大气，
-  // 气柱只会更长，不会更短。上一版写 `38 * exp(elev/3)` 让负仰角越深
-  // 消光越小（越亮），方向反了，表现为"天边最远的云反而不红了"。
-  // 这里把负仰角按地平线处理（气柱取 Kasten–Young 在 0° 的极限值 38），
-  // 既保守又单调。真正的下方遮挡由 `isVisibleFromObserver` 的双地平线
-  // 判据负责，不在这里用消光去近似。
-  const slantFactor = kastenYoungAirmass(clamp(elevationDeg, 0, 90));
-
-  // **只积分观测者与云层之间的真实子气柱**（P1 修复）。
-  //
-  // 上一版直接用整层斜程：头顶 1km 处的近云也会吃掉整条大气柱与
-  // 22km 处的平流层臭氧，表现出"近云过暗、颜色过脏"。
-  // 用两条指数柱的差值取子柱份额，并给两端设下限避免同高时除零。
-  const z1 = Math.max(observerM, 0) / 1000;
-  const z2 = Math.max(cloudMslM, 0) / 1000;
-  const raySubCol = Math.max(
-    Math.abs(Math.exp(-z1 / H_RAYLEIGH) - Math.exp(-z2 / H_RAYLEIGH)),
-    0.05,
-  );
-  const aerSubCol = Math.max(
-    Math.abs(Math.exp(-z1 / H_AEROSOL) - Math.exp(-z2 / H_AEROSOL)),
-    0.08,
-  );
-  // 对流层内的云（<12km）到地面的视线**不穿过** 22km 的臭氧主层，
-  // 只含约 10% 的对流层本底臭氧。把它按整层算会高估臭氧 3–20 倍。
-  const o3SubCol = 0.1 * raySubCol;
-
-  const airmass = slantFactor * raySubCol;
-
-  const hygro = 1 + Math.pow(clamp((rh - 55) / 45, 0, 1), 2) * 1.15;
-  const tauO3Vert = tauO3FromColumn(ozoneColumnDu);
-
+  const geometry: RadiativeGeometry = {
+    sunAltitudeDeg: 0, cloudMslM, groundMslM, ringKm: distKm,
+    observerMslM: observerM, aod, angstrom, humidity: rh, ozoneColumnDu,
+  };
+  const { elevationDeg, rayAirmass, aerAirmass, o3Airmass, hygro } = computeViewPathAirmasses(geometry);
+  const tauO3Base = tauO3FromColumn(ozoneColumnDu);
   const rgb: RgbColor = { r: 0, g: 0, b: 0 };
   for (const ch of ['r', 'g', 'b'] as const) {
-    const lam = LAMBDA[ch] / 550;
-    const tauRay = TAU_R550 * Math.pow(lam, -4) * slantFactor * raySubCol;
-    const tauAer = aod * hygro * Math.pow(lam, -angstrom) * slantFactor * aerSubCol;
-    const tauO3 = tauO3Vert * ozoneExtinctionRel(LAMBDA[ch]) * slantFactor * o3SubCol;
-    rgb[ch] = Math.exp(-(tauRay + tauAer + tauO3));
+    rgb[ch] = transmittanceFromAirmasses(LAMBDA[ch], rayAirmass, aerAirmass, o3Airmass, aod, angstrom, hygro, tauO3Base);
   }
-  return { rgb, elevationDeg, airmass };
+  return { rgb, elevationDeg, airmass: rayAirmass };
 }
 
 /**
@@ -1069,9 +1164,9 @@ export function compositeCloudColor(
   return { color, intensity };
 }
 
-/** Kasten–Young (1979) 大气质量 */
+/** Kasten–Young (1989) 大气质量（输入几何高度角，内部按 Saemundsson 大气折射转为视高度角） */
 export function kastenYoungAirmass(altitudeDeg: number): number {
-  const a = Math.max(altitudeDeg, -1.5);
+  const a = Math.max(apparentAltitudeDeg(altitudeDeg), -1.5);
   return 1 / (Math.sin(toRad(a)) + 0.50572 * Math.pow(a + 6.07995, -1.6364));
 }
 
@@ -1163,7 +1258,7 @@ export function effectiveGroundHeightRangeM(aod: number): { min: number; max: nu
  * @returns 0~1 的受光乘子（1 = 无额外削弱）
  */
 export function aerosolImmersionFactor(cloudAglM: number, aod: number, visM: number): number {
-  if (!Number.isFinite(aod) || aod <= 0) return 1;
+  if (!Number.isFinite(aod) || aod < 0) return 1;
   if (!Number.isFinite(cloudAglM)) return 1;
 
   // 只有「云位于气溶胶层内部」才削弱。气溶胶标高取 1.5km 的气候值，
@@ -1174,16 +1269,11 @@ export function aerosolImmersionFactor(cloudAglM: number, aod: number, visM: num
   // 位置项：越深入气溶胶层削弱越强（0 → 1）
   const depth01 = 1 - clamp(cloudAglM / Math.max(aerosolTopM, 1), 0, 1);
 
-  // 强度项：**能见度与 AOD 必须取较差者**。
-  //
-  // 只看能见度会漏判：CAMS 给的 AOD 0.9（重度霾）而模式能见度仍是 20km
-  // （很常见，因为两者来自不同子模式且更新节奏不同）时，纯能见度判据
-  // 给出 severity=0，于是重度霾对低云完全没有削弱 —— 这是错的。
-  // 取 max 让两路信号互为兜底，任一指向重霾就按重霾处理。
+  // 强度项：**能见度与 AOD 必须取较差者**，并用 smoothRamp 替代分段线性 clamp，保证 C¹ 连续。
   const visKm = visM > 0 ? visM / 1000 : visibilityFromAodKm(aod);
-  const severityVis = clamp((20 - visKm) / 18, 0, 1);
+  const severityVis = smoothRamp(20 - visKm, 18);
   // AOD 0.10（干净）→0；0.70（重霾）→1。与 spectral.ts 的 AOD 分档对齐。
-  const severityAod = clamp((aod - 0.1) / 0.6, 0, 1);
+  const severityAod = smoothRamp(aod - 0.1, 0.6);
   const severity = Math.max(severityVis, severityAod);
 
   // 平滑启动：AOD < 0.1 且能见度 >20km 时两项都为 0，因子恒为 1
@@ -1205,10 +1295,12 @@ export function aerosolImmersionFactor(cloudAglM: number, aod: number, visM: num
   return 1 - 0.85 * raw;
 }
 
-/** 由 AOD 反演能见度 (km) —— 供 `aerosolImmersionFactor` 的内部兜底使用 */
-function visibilityFromAodKm(aod: number): number {
-  const sigmaExt = Math.max(aod, 1e-3) / 1.5; // km⁻¹，标高 1.5km
-  return clamp(3.912 / sigmaExt, 0.3, 60);
+/** 由 AOD 与湿度反演能见度 (km) —— 与 spectral.ts:visibilityFromAod 统一吸湿增长口径 */
+function visibilityFromAodKm(aod: number, rh = 55): number {
+  const RH = clamp(rh, 1, 100);
+  const hygroscopic = 1 + Math.pow(clamp((RH - 55) / 45, 0, 1), 2) * 1.15;
+  const sigmaExt = (Math.max(aod, 0) * hygroscopic) / 1.5; // km⁻¹，标高 1.5km
+  return clamp(3.912 / Math.max(sigmaExt, 0.02), 0.3, 60);
 }
 
 // ── 云光学厚度反演（2026-11 新增：补上 COT 缺口）────────────────────────
@@ -1299,7 +1391,7 @@ export function clearSkySwTransmittance(sunAltitudeDeg: number, aod: number): nu
  * 所以结果只反映云的贡献。物理上必须这样 —— 否则晴空也会被算出
  * 十几的光学厚度（大气本底被误当云）。
  *
- * **太阳高度角下限 15°（实测确定的硬门槛）**：
+ * **太阳高度角下限 10°（`COT_MIN_SUN_ALT_DEG = 10°`，实测确定的硬门槛）**：
  * 低太阳角时 SW/TOA 比值不可用，原因是双向的 ——
  *  ① 分母 TOA 趋 0，比值数值不稳定
  *  ② 更致命的是**晴空基线与模式的低角行为不匹配**：实测太阳 5.1°、AOD 0.5 时
@@ -1310,7 +1402,7 @@ export function clearSkySwTransmittance(sunAltitudeDeg: number, aod: number): nu
  *     把本该最亮时段的云消光砍掉 55%。
  *  ③ 这个时段恰好是日落前 30 分钟 —— 最关键的预报窗口
  *
- * 所以反演只在 α ≥ 15° 时启用。宁可整场不做 COT 修正（factor=1，
+ * 所以反演只在 α ≥ 10°（`COT_MIN_SUN_ALT_DEG`）时启用。宁可整场不做 COT 修正（factor=1，
  * 退回气候态 LWP 表），也不要在关键时刻用一个错 7 倍的乘子。
  *
  * @param shortwaveW     地面短波总辐射 W/m²
@@ -1319,6 +1411,19 @@ export function clearSkySwTransmittance(sunAltitudeDeg: number, aod: number): nu
  * @param aod            550nm AOD，用于算晴空基线
  * @returns 云的等效 τ；输入不可用、太阳太低、或晴空时返回 null
  */
+function isValidRadiationPair(
+  shortwaveW: number | undefined,
+  toaW: number | undefined,
+): shortwaveW is number {
+  if (shortwaveW == null || toaW == null) return false;
+  if (!Number.isFinite(shortwaveW) || !Number.isFinite(toaW)) return false;
+  // TOA 太小时比值没有物理意义（夜间 / 太阳贴地平线，分母趋 0）
+  if (toaW < 80 || shortwaveW < 0) return false;
+  // 地面辐射不可能显著超过 TOA（观测/模式误差留 5% 余量）
+  if (shortwaveW > toaW * 1.05) return false;
+  return true;
+}
+
 export function inferCloudOpticalDepthFromRadiation(
   shortwaveW: number | undefined,
   toaW: number | undefined,
@@ -1327,18 +1432,19 @@ export function inferCloudOpticalDepthFromRadiation(
 ): number | null {
   // **低太阳角一律不反演**（见上面的 ①②③）
   if (!Number.isFinite(sunAltitudeDeg) || sunAltitudeDeg < COT_MIN_SUN_ALT_DEG) return null;
+  if (!isValidRadiationPair(shortwaveW, toaW)) return null;
 
-  const tau = inferCloudOpticalDepth(shortwaveW, toaW);
-  if (tau == null) return null;
   const tClear = clearSkySwTransmittance(sunAltitudeDeg, aod);
-  // 晴空基线为 1（不该发生，因为上面已卡 15°）时无法剥离，跳过
+  // 晴空基线为 1（不该发生，因为上面已卡 10°）时无法剥离，跳过
   if (tClear >= 0.999) return null;
   // 云透射率 = 观测比值 / 晴空基线。>1 说明观测比晴空还亮
   // （反射云 + 雪面 / 模式不一致），此时不可信。
-  const Tobs = clamp(shortwaveW! / toaW!, 0.02, 1);
+  const Tobs = clamp(shortwaveW / toaW!, 0.02, 1);
   const Tcloud = Tobs / tClear;
   if (Tcloud >= 1.0) return null;
-  const B = 0.075;
+  // 引入天顶角余弦 μ₀ = sin(α) 修正两流斜率，消除低太阳角 COT 漂移
+  const mu0 = Math.max(Math.sin(toRad(sunAltitudeDeg)), 0.15);
+  const B = (0.75 * (1 - 0.85)) / mu0;
   return clamp((1 / Math.max(Tcloud, 0.02) - 1) / B, 0, 60);
 }
 
@@ -1360,14 +1466,9 @@ export function inferCloudOpticalDepth(
   shortwaveW: number | undefined,
   toaW: number | undefined,
 ): number | null {
-  if (shortwaveW == null || toaW == null) return null;
-  if (!Number.isFinite(shortwaveW) || !Number.isFinite(toaW)) return null;
-  // TOA 太小时比值没有物理意义（夜间 / 太阳贴地平线，分母趋 0）
-  if (toaW < 80 || shortwaveW < 0) return null;
-  // 地面辐射不可能显著超过 TOA（观测/模式误差留 5% 余量）
-  if (shortwaveW > toaW * 1.05) return null;
+  if (!isValidRadiationPair(shortwaveW, toaW)) return null;
 
-  const T = clamp(shortwaveW / toaW, 0.02, 1);
+  const T = clamp(shortwaveW / toaW!, 0.02, 1);
   // b = (1 − g)/2，取 g ≈ 0.85（水云/冰云在可见光的典型不对称因子）
   const B = 0.075;
   const tau = (1 / T - 1) / B;

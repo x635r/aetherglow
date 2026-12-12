@@ -1,154 +1,302 @@
 import { LEVEL_BY_KEY } from '../../engine/constants';
+import { cloudLitFactor } from '../../engine/optics';
 import type { SunsetPredictionOutput } from '../../engine/types';
 import { InfoTip, Panel } from '../primitives';
+import {
+  CLOUD_ROLE_COLORS,
+  CLOUD_ROLE_FILLS,
+  CLOUD_ROLE_LABELS,
+  type CloudRoleKey,
+} from '../shared/cloudRoleColors';
 
-const ROLE_COLOR: Record<string, string> = {
-  golden: '#ffb340',
-  high: '#c494fc',
-  mid: '#98b4d2',
-  low: '#7e9ebc',
-};
+const ROLE_ORDER: CloudRoleKey[] = ['golden', 'high', 'mid', 'low'];
 
 /**
- * 光路诊断 + 否决说明 + 环渗透表。
- * 这里把所有「为什么是这个分数」摊开，避免黑箱。
+ * 逐层光学账簿 + 否决说明 + 光路环衰减。
  */
-export function DiagnosticsCard({ p }: { p: SunsetPredictionOutput }) {
+export function DiagnosticsCard({
+  p,
+  embedded = false,
+}: {
+  p: SunsetPredictionOutput;
+  embedded?: boolean;
+}) {
   const veto = p.veto;
 
-  return (
-    <Panel
-      className="col-span-full lg:col-span-6 xl:col-span-4"
-      title="光路诊断 · 逐层可追溯"
-      subtitle="质量 × 受光 × 透过 × 可见 = 贡献；透过 = 阳光抵达该层时穿过上层云后剩余的份额（雨水、云量、云光学厚度）"
-      right={<InfoTip text="受光(晨昏线)与透过(云光学厚度+地形)是两个独立判据。云量滚筒鼠标悬停可看光路穿层里程与累计 τ。" />}
-      bodyClass="!pt-0"
-    >
-      {/* 否决条 */}
+  const body = (
+    <>
+      {/* 否决状态条 */}
       {veto.active ? (
-        <div
-          className="mb-2.5 rounded-xl border p-2.5"
-          style={{
-            borderColor: 'rgba(255,107,107,0.35)',
-            background: 'linear-gradient(135deg, rgba(255,60,90,0.10), rgba(255,60,90,0.03))',
-          }}
-        >
-          <div className="flex items-start gap-2">
-            <span className="mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full bg-rose-500/20 text-[11px] font-bold text-rose-300">
-              !
+        <div className="mb-3 rounded-[2px] border border-[#A92B3A]/40 bg-[#A92B3A]/[0.07] p-2.5">
+          <div className="flex items-start gap-2.5">
+            <span className="mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-[2px] border border-[#A92B3A]/45 bg-[#FAF7F1] text-[#A92B3A]">
+              <AlertIcon />
             </span>
             <div className="min-w-0">
-              <div className="text-[11.5px] font-semibold text-rose-200">{veto.title}</div>
-              <p className="mt-0.5 text-[11px] leading-relaxed text-rose-200/70 break-anywhere">{veto.detail}</p>
+              <div className="text-[12px] font-semibold text-[#A92B3A]">{veto.title}</div>
+              <p className="mt-0.5 text-[11.5px] leading-relaxed text-[#46433D] break-anywhere">
+                {veto.detail}
+              </p>
             </div>
-            <span className="num ml-auto shrink-0 rounded bg-black/30 px-1.5 py-0.5 text-[11px] text-rose-300">
+            <span className="num ml-auto shrink-0 rounded-[2px] border border-[#A92B3A]/35 bg-[#FAF7F1] px-1.5 py-0.5 text-[11px] font-semibold text-[#A92B3A]">
               ×{veto.penalty.toFixed(2)}
             </span>
           </div>
         </div>
       ) : (
-        <div className="mb-2.5 flex items-center gap-2 rounded-xl border border-teal-300/25 bg-teal-400/[0.07] px-2.5 py-2">
-          <span className="grid h-4 w-4 place-items-center rounded-full bg-teal-400/20 text-[11px] font-bold text-teal-300">✓</span>
-          <span className="text-[11px] font-medium text-teal-200">{veto.title}</span>
-          <span className="ml-auto text-[11px] text-teal-200/60">光路无否决</span>
+        <div className="mb-3 flex items-center gap-2 rounded-[2px] border border-[#236B5E]/35 bg-[#236B5E]/[0.06] px-2.5 py-2">
+          <span className="grid h-4 w-4 shrink-0 place-items-center rounded-[2px] border border-[#236B5E]/40 bg-[#FAF7F1] text-[#236B5E]">
+            <CheckIcon />
+          </span>
+          <span className="text-[12px] font-medium text-[#1C1B19]">{veto.title}</span>
+          <span className="ml-auto text-[11px] font-medium text-[#236B5E]">光路无否决</span>
         </div>
       )}
 
-      {/* 逐层表 */}
-      <div className="overflow-hidden rounded-lg border border-white/[0.07]">
-        <div className="grid grid-cols-[46px_1fr_38px_38px_38px_42px] gap-1 border-b border-white/[0.07] bg-white/[0.03] px-2 py-1.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-slate-500">
-          <span>层</span>
-          <span>云量</span>
-          <span className="text-right">质量</span>
-          <span className="text-right">环透过</span>
-          <span className="text-right">可见</span>
-          <span className="text-right">贡献</span>
-        </div>
-        {p.layers.map((l) => {
-          const color = ROLE_COLOR[l.role] ?? '#98b4d2';
-          const dbg = p.debug.layerDebug.find((d) => d.key === l.key);
-          return (
-            <div
-              key={l.key}
-              className="grid grid-cols-[46px_1fr_38px_38px_38px_42px] items-center gap-1 border-b border-white/[0.045] px-2 py-1.5 last:border-0"
-              style={{ background: l.role === 'golden' ? 'rgba(255,179,64,0.035)' : undefined }}
-              title={
-                dbg
-                  ? `光路穿层里程 ${dbg.pathKm.toFixed(0)}km · 最优受光环 ${dbg.bestRingKm}km · 累计 τ ${dbg.pathOpticalDepth.toFixed(2)}`
-                  : undefined
-              }
-            >
-              <span className="num flex items-center gap-1 text-[11px]" style={{ color }}>
-                <span className="h-1.5 w-1.5 shrink-0 rounded-sm" style={{ background: color }} />
-                {LEVEL_BY_KEY[l.key].hpa}
-              </span>
-              <div className="flex items-center gap-1.5">
-                <div className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-white/[0.07]">
-                  <div className="h-full rounded-full" style={{ width: `${l.cover}%`, background: color, opacity: 0.7 }} />
-                </div>
-                <span className="num w-6 shrink-0 text-right text-[11px] text-slate-400">{Math.round(l.cover)}</span>
-              </div>
-              <span className="num text-right text-[11px] text-slate-300">{l.quality.toFixed(2)}</span>
-              <span
-                className="num text-right text-[11px]"
-                style={{ color: l.terrainBlocked ? '#ff6b6b' : 'rgba(180,196,216,0.9)' }}
-              >
-                {l.transmittance.toFixed(2)}
-              </span>
-              <span className="num text-right text-[11px] text-slate-400">
-                {l.visible >= 1 ? '✓' : l.visible > 0.1 ? '~' : '✗'}
-              </span>
-              <span className="num text-right text-[11px] font-semibold" style={{ color: l.contribution > 0.05 ? color : 'rgba(126,146,172,0.8)' }}>
-                {l.contribution.toFixed(2)}
-              </span>
-            </div>
-          );
-        })}
+      {/* 云层角色图例（统一矿物颜料映射） */}
+      <div className="mb-2 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] text-[#46433D]">
+        {ROLE_ORDER.map((role) => (
+          <span key={role} className="inline-flex items-center gap-1.5">
+            <span
+              className="h-2 w-2 shrink-0 rounded-[1px]"
+              style={{ background: CLOUD_ROLE_COLORS[role] }}
+              aria-hidden="true"
+            />
+            <span>{CLOUD_ROLE_LABELS[role]}</span>
+          </span>
+        ))}
       </div>
 
-      {/* 环渗透 */}
-      <div className="mt-2.5">
-        <div className="mb-1.5 flex items-center justify-between">
-          <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-slate-500">光路环衰减</span>
-          <span className="text-[11px] text-slate-500">600hPa 光路 · 橙色=地形</span>
-        </div>
-        <div className="flex items-end gap-1">
-          {p.rings.map((r) => {
-            const h = 8 + r.transmittance * 30;
-            return (
-              <div key={r.ringKm} className="flex min-w-0 flex-1 flex-col items-center gap-0.5">
+      {/* 瑞士印刷墨线逐层账簿表 */}
+      <div className="overflow-x-auto rounded-[2px] border border-[#1C1B19]/25 bg-[#FAF7F1]">
+        <div className="min-w-[300px]">
+          <div className="grid grid-cols-[48px_1fr_40px_44px_34px_44px] gap-1.5 border-b border-[#1C1B19]/20 bg-[#EDE7DC] px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-[#46433D] sm:grid-cols-[54px_1fr_44px_48px_38px_48px]">
+            <span>层</span>
+            <span>云量</span>
+            <span className="text-right">质量</span>
+            <span className="text-right">环透过</span>
+            <span className="text-center">可见</span>
+            <span className="text-right">贡献</span>
+          </div>
+          <div className="divide-y divide-[#1C1B19]/[0.12]">
+            {p.layers.map((l) => {
+              const role = l.role as CloudRoleKey;
+              const textColor = CLOUD_ROLE_COLORS[role] ?? '#46433D';
+              const fillColor = CLOUD_ROLE_FILLS[role] ?? textColor;
+              const dbg = p.debug.layerDebug.find((d) => d.key === l.key);
+              const lit = cloudLitFactor(l.altitudeM, p.sunAltitudeDeg, l.role);
+              const litText = `受光 ${Math.round(lit * 100)}%`;
+              return (
                 <div
-                  className="w-full rounded-t-sm transition-all duration-500"
+                  key={l.key}
+                  className="grid grid-cols-[48px_1fr_40px_44px_34px_44px] items-center gap-1.5 px-2.5 py-1.5 transition-colors hover:bg-[#EDE7DC]/45 sm:grid-cols-[54px_1fr_44px_48px_38px_48px]"
+                  style={{
+                    backgroundColor: l.role === 'golden' ? 'rgba(200, 70, 35, 0.045)' : undefined,
+                  }}
+                  title={
+                    dbg
+                      ? `${litText} · 光路穿层里程 ${dbg.pathKm.toFixed(0)}km · 最优受光环 ${dbg.bestRingKm}km · 累计 τ ${dbg.pathOpticalDepth.toFixed(2)}`
+                      : litText
+                  }
+                >
+                  <span
+                    className="num flex items-center gap-1.5 text-[11.5px] font-semibold"
+                    style={{ color: textColor }}
+                  >
+                    <span className="h-2 w-2 shrink-0 rounded-[1px]" style={{ background: textColor }} />
+                    {LEVEL_BY_KEY[l.key].hpa}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <div className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-[1px] bg-[#E5DED0]">
+                      <div
+                        className="h-full rounded-[1px]"
+                        style={{ width: `${l.cover}%`, background: fillColor, opacity: 0.85 }}
+                      />
+                    </div>
+                    <span className="num w-6 shrink-0 text-right text-[11.5px] text-[#1C1B19]">
+                      {Math.round(l.cover)}
+                    </span>
+                  </div>
+                  <span className="num text-right text-[11.5px] text-[#46433D]">
+                    {l.quality.toFixed(2)}
+                  </span>
+                  <span
+                    className={`num text-right text-[11.5px] ${
+                      l.terrainBlocked ? 'font-semibold text-[#A92B3A]' : 'text-[#1C1B19]'
+                    }`}
+                  >
+                    {l.transmittance.toFixed(2)}
+                  </span>
+                  <span
+                    className="flex items-center justify-center"
+                    title={l.visible >= 1 ? '可见' : l.visible > 0.1 ? '部分可见' : '被低云遮挡'}
+                    aria-label={l.visible >= 1 ? '可见' : l.visible > 0.1 ? '部分可见' : '不可见'}
+                  >
+                    {l.visible >= 1 ? (
+                      <span className="text-[#236B5E]">
+                        <CheckIcon />
+                      </span>
+                    ) : l.visible > 0.1 ? (
+                      <span className="text-[#8B5613]">
+                        <PartialIcon />
+                      </span>
+                    ) : (
+                      <span className="text-[#A92B3A]">
+                        <CrossIcon />
+                      </span>
+                    )}
+                  </span>
+                  <span
+                    className="num text-right text-[11.5px] font-semibold"
+                    style={{ color: l.contribution > 0.05 ? textColor : '#69645B' }}
+                  >
+                    {l.contribution.toFixed(2)}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* 光路环衰减 */}
+      <div className="mt-3.5">
+        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#46433D]">
+            光路环衰减
+          </span>
+          <span className="text-[11px] text-[#69645B]">主导光路 · 胭脂红=地形阻断</span>
+        </div>
+        <div className="flex items-end gap-1.5 border-b border-[#1C1B19]/20 pb-1.5">
+          {p.rings.map((r) => {
+            const h = 8 + r.transmittance * 32;
+            return (
+              <div key={r.ringKm} className="flex min-w-0 flex-1 flex-col items-center gap-1">
+                <div
+                  className="w-full rounded-t-[1px] border-t transition-all duration-500"
                   style={{
                     height: h,
+                    borderTopColor: r.terrainBlocked ? '#A92B3A' : '#A66A1E',
                     background: r.terrainBlocked
-                      ? 'linear-gradient(to top, #ff4d6d66, #ff4d6d)'
-                      : `linear-gradient(to top, rgba(255,179,64,0.16), rgba(255,179,64,${0.35 + r.transmittance * 0.6}))`,
+                      ? 'linear-gradient(to top, rgba(169,43,58,0.22), rgba(169,43,58,0.82))'
+                      : `linear-gradient(to top, rgba(166,106,30,0.16), rgba(200,70,35,${0.28 + r.transmittance * 0.56}))`,
                   }}
-                  title={`${r.ringKm}km · T=${r.transmittance.toFixed(2)} · 云 ${Math.round(r.cloudCoverTotal)}%`}
+                  title={`${r.ringKm}km · T=${r.transmittance.toFixed(2)} · 云 ${Math.round(r.cloudCoverTotal)}%${r.terrainBlocked ? ' · 地形阻断' : ''}`}
                 />
-                <span className="num text-[11px] text-slate-500">{r.ringKm}</span>
+                <span className="num text-[11px] text-[#46433D]">{r.ringKm}</span>
               </div>
             );
           })}
         </div>
-        <div className="mt-1.5 grid grid-cols-3 gap-1.5">
+        <div className="mt-2.5 grid grid-cols-3 gap-2">
           <SmallStat label="观测海拔" value={`${Math.round(p.observerHeightM)}m`} />
-          {/* `p.cloudBaseM` 是「≥20% 覆盖的最低一层」—— 晴天只有 250hPa 卷云时
-              它会是 10.6km，标成「云底」会让人误以为是低云底（线上实测到过）。
-              这里按真实存在的层标注层名，无云则显示「无」。 */}
           <SmallStat label="最低云层" value={lowestLayerLabel(p)} />
-          <SmallStat label="云海反转" value={p.cloudSeaReversal ? '已触发' : '未触发'} accent={p.cloudSeaReversal ? '#38e8d0' : undefined} />
+          <SmallStat
+            label="云海反转"
+            value={p.cloudSeaReversal ? '已触发' : '未触发'}
+            accent={p.cloudSeaReversal ? '#236B5E' : undefined}
+          />
         </div>
       </div>
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <div className="min-w-0">
+        <div className="mb-2.5 flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <h3 className="text-[13px] font-semibold text-[#1C1B19]">逐层光学账簿 · 可追溯贡献</h3>
+            <p className="mt-0.5 text-[12px] leading-snug text-[#46433D] break-anywhere">
+              质量 × 受光 × 透过 × 可见 = 贡献；透过 = 阳光沿实际光路穿过各相交云层、降水与地形后剩余的照明份额
+            </p>
+          </div>
+          <InfoTip text="受光(晨昏线)与透过(云光学厚度+地形)是两个独立判据。悬停逐层行可查看受光比例、光路穿层里程与累计 τ。" />
+        </div>
+        {body}
+      </div>
+    );
+  }
+
+  return (
+    <Panel
+      className="col-span-full lg:col-span-6 xl:col-span-4"
+      title="逐层光学账簿 · 可追溯贡献"
+      subtitle="质量 × 受光 × 透过 × 可见 = 贡献；透过 = 阳光沿实际光路穿过各相交云层、降水与地形后剩余的照明份额"
+      right={<InfoTip text="受光(晨昏线)与透过(云光学厚度+地形)是两个独立判据。悬停逐层行可查看受光比例、光路穿层里程与累计 τ。" />}
+      bodyClass="!pt-0"
+    >
+      {body}
     </Panel>
   );
 }
 
-/**
- * 最低的真实云层（≥5% 覆盖），格式 `925hPa · 811m`；无云返回「无」。
- * 不用 `p.cloudBaseM` —— 它是任意层最低云底，晴天只有卷云时会是 10.6km。
- */
+function AlertIcon() {
+  return (
+    <svg
+      viewBox="0 0 12 12"
+      className="h-3 w-3"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      <path d="M6 2.5v4.2" />
+      <circle cx="6" cy="9.3" r="0.7" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+function CheckIcon() {
+  return (
+    <svg
+      viewBox="0 0 12 12"
+      className="h-3.5 w-3.5"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M2.2 6.3 4.8 8.9 9.8 3.3" />
+    </svg>
+  );
+}
+
+function CrossIcon() {
+  return (
+    <svg
+      viewBox="0 0 12 12"
+      className="h-3.5 w-3.5"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      <path d="M3 3l6 6M9 3 3 9" />
+    </svg>
+  );
+}
+
+function PartialIcon() {
+  return (
+    <svg
+      viewBox="0 0 12 12"
+      className="h-3.5 w-3.5"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      <path d="M2.5 6h7" />
+    </svg>
+  );
+}
+
 function lowestLayerLabel(p: SunsetPredictionOutput): string {
   const withCloud = p.layers.filter((l) => l.cover > 5).sort((a, b) => a.altitudeM - b.altitudeM);
   if (!withCloud.length) return '无';
@@ -158,9 +306,12 @@ function lowestLayerLabel(p: SunsetPredictionOutput): string {
 
 function SmallStat({ label, value, accent }: { label: string; value: string; accent?: string }) {
   return (
-    <div className="rounded-md border border-white/[0.06] bg-white/[0.022] px-1.5 py-1">
-      <div className="text-[11px] uppercase tracking-[0.08em] text-slate-500">{label}</div>
-      <div className="num mt-0.5 truncate text-[11px] font-semibold" style={{ color: accent ?? 'rgba(214,226,242,0.9)' }}>
+    <div className="rounded-[2px] border border-[#1C1B19]/[0.18] bg-[#F6F2EA] px-2 py-1.5">
+      <div className="text-[11px] uppercase tracking-[0.08em] text-[#69645B]">{label}</div>
+      <div
+        className="num mt-0.5 truncate text-[11.5px] font-semibold"
+        style={{ color: accent ?? '#1C1B19' }}
+      >
         {value}
       </div>
     </div>

@@ -53,9 +53,9 @@ function mkSample(t: number, sc: Scenario, ringIndex = 0): HourlySample {
     cloud,
     levelHeightM,
     levelTempC: {},
-    cloudLow: (cover['925'] ?? 0) * 100,
-    cloudMid: (cover['700'] ?? 0) * 100,
-    cloudHigh: ((cover['300'] ?? 0) + (cover['400'] ?? 0)) * 50,
+    cloudLow: Math.max(cover['1000'] ?? 0, cover['925'] ?? 0, cover['850'] ?? 0) * 100,
+    cloudMid: Math.max(cover['700'] ?? 0, cover['600'] ?? 0, cover['500'] ?? 0) * 100,
+    cloudHigh: Math.max(cover['400'] ?? 0, cover['300'] ?? 0, cover['250'] ?? 0, cover['200'] ?? 0) * 100,
     cloudTotal: Math.max(...LEVEL_KEYS.map((k) => cloud[k])),
     precipitation: sc.precip ?? 0,
     humidity: sc.humidity ?? 55,
@@ -111,7 +111,7 @@ export function buildScenario(sc: Scenario, model: ModelId = 'ecmwf'): ForecastB
   };
 }
 
-export function run(sc: Scenario, observerHeightM = 0): number {
+export function run(sc: Scenario, observerHeightM = 0, vividnessScale?: number): number {
   const bundle = buildScenario(sc);
   const p = predictSunset({
     point: { lat: 31.23, lon: 121.47 },
@@ -125,6 +125,7 @@ export function run(sc: Scenario, observerHeightM = 0): number {
     eventMs: Date.UTC(2026, 10, 3, 9, 5),
     daily: { sunriseMs: null, sunsetMs: Date.UTC(2026, 10, 3, 9, 5) },
     compareModels: ['ecmwf'],
+    vividnessScale,
   });
   return p.vividness;
 }

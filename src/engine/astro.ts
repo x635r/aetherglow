@@ -102,47 +102,71 @@ export function norm360(x: number): number {
   return ((x % 360) + 360) % 360;
 }
 
+/**
+ * Saemundsson (Meeus 16.4) 大气折射修正：由几何高度角求视高度角（°）。
+ * 在 [-2°, -1°] 区间将折射量平滑渐弱至 0，消除 -1° 处 0.65° 阶跃；更低高度角退回几何高度角。
+ */
+export function apparentAltitudeDeg(geomAltDeg: number): number {
+  if (geomAltDeg <= -2.0) return geomAltDeg;
+  const refracArcmin = 1.02 / Math.tan(toRad(geomAltDeg + 10.3 / (geomAltDeg + 5.11)));
+  const t = geomAltDeg >= -1.0 ? 1 : geomAltDeg + 2.0;
+  const taper = t * t * (3 - 2 * t);
+  return geomAltDeg + (Math.max(refracArcmin, 0) / 60) * taper;
+}
+
+/** 常用太阳高度角阈值（°）：日出/日落及三类晨昏蒙影 */
+export const TWILIGHT_ALTITUDES = {
+  sunrise: -0.833,
+  civil: -6,
+  nautical: -12,
+  astronomical: -18,
+} as const;
+
 /** 太阳视半径 16′ + 平均折射 34′ → 日出日落判定高度角 */
-const SUNRISE_ALTITUDE = -0.833;
+const SUNRISE_ALTITUDE = TWILIGHT_ALTITUDES.sunrise;
 
 /**
- * 计算某日（本地日期锚定的 UTC 日）的日出/日落时刻。
+ * 计算指定扫描窗口内的日出/日落（或晨昏蒙影）时刻。
  *
- * 做法：在给定日的 00:00 UTC 起，以 10 分钟粗扫找到高度角穿越
- * SUNRISE_ALTITUDE 的日子内部区间，再用二分法收敛到 ±2 秒。
+ * 做法：自 dayStartMs 起在 windowHours（默认严格 24 小时）内，以 2 分钟粗扫
+ * 找到高度角穿越 altitudeDeg 的区间（防止高纬极圈浅穿越漏检），再用二分法收敛到毫秒级。
  *
- * @param dayStartMs 当日 00:00（UTC）时间戳，允许带任意日偏移
- * @param mode sunrise | sunset
- * @returns UTC 毫秒；极昼/极夜返回 null
+ * @param dayStartMs   扫描起点 UTC 毫秒（建议传入本地午夜对应的 UTC 毫秒）
+ * @param mode         sunrise | sunset
+ * @param altitudeDeg  目标高度角（默认 -0.833°，可传入 TWILIGHT_ALTITUDES）
+ * @param windowHours  扫描窗口时长（小时，默认严格 24）
+ * @returns UTC 毫秒；窗口内无穿越（如极昼/极夜）返回 null
  */
 export function sunEvent(
   dayStartMs: number,
   lat: number,
   lon: number,
   mode: 'sunrise' | 'sunset',
+  altitudeDeg = SUNRISE_ALTITUDE,
+  windowHours = 24,
 ): number | null {
-  const step = 10 * 60 * 1000;
-  const f = (t: number) => sunPosition(t, lat, lon).altitude - SUNRISE_ALTITUDE;
+  const step = 2 * 60 * 1000;
+  const endMs = dayStartMs + windowHours * 3600 * 1000;
+  const f = (t: number) => sunPosition(t, lat, lon).altitude - altitudeDeg;
 
   let prevT = dayStartMs;
   let prevV = f(prevT);
 
-  for (let t = dayStartMs + step; t <= dayStartMs + 36 * 3600 * 1000; t += step) {
+  for (let t = dayStartMs + step; t <= endMs; t += step) {
     const v = f(t);
-    const rising = prevV < 0 && v >= 0;
-    const setting = prevV > 0 && v <= 0;
-    const hit = mode === 'sunrise' ? rising : setting;
-    if (hit) {
+    const rising = prevV <= 0 && v > 0;
+    const setting = prevV >= 0 && v < 0;
+    if (mode === 'sunrise' ? rising : setting) {
       let lo = prevT;
       let hi = t;
       for (let i = 0; i < 32; i++) {
         const mid = (lo + hi) / 2;
-        const risingNow = f(mid) >= 0;
+        const above = f(mid) >= 0;
         if (mode === 'sunrise') {
-          if (risingNow) hi = mid;
+          if (above) hi = mid;
           else lo = mid;
         } else {
-          if (risingNow) lo = mid;
+          if (above) lo = mid;
           else hi = mid;
         }
       }
@@ -179,7 +203,7 @@ export function destinationPoint(
       Math.cos(d) - Math.sin(lat1R) * Math.sin(lat2),
     );
 
-  return { lat: toDeg(lat2), lon: ((((toDeg(lon2) + 540) % 360) - 180)) };
+  return { lat: toDeg(lat2), lon: (((toDeg(lon2) + 540) % 360) + 360) % 360 - 180 };
 }
 
 /** 两点球面距离 (km) */
@@ -260,8 +284,8 @@ export function formatClock(utcMs: number, tzOffsetSeconds = 0, withSeconds = fa
  *      advectLag = min(Δt/2, distKm / v)
  *
  *   `distKm / v` 是"一个云块从采样环移过来需要多久"。对**环向序列**
- *   这个平移是真实的（同一云系在移到本地前先经过近环）；对 0km 序列
- *   只能取半格补偿（因为前后两个时刻的风不同）。
+ *   这个平移是近似的（同一云系在移到本地前先经过近环）；0km 环没有
+ *   相对环距，不做半格补偿，避免本地与远环时效单调性反转。
  *
  * **为什么限制在 Δt/2**：整格平移会让 t 时刻直接取到 t−1h 的值，
  * 造成相反方向的偏置（"永远晚一小时"）。取半格是折中：既保留平流
@@ -269,7 +293,7 @@ export function formatClock(utcMs: number, tzOffsetSeconds = 0, withSeconds = fa
  *
  * **诚实标注**：这是一阶近似，不做真正的二维/三维轨迹追踪。
  * 它的价值在于**恢复相位信息**（峰值时刻、云洞过境时刻），
- * 而不是提升数值精度。风向垂直视线时收益最大，平行时接近零。
+ * 而不是提升数值精度。只保留沿视线吹向观测者的风向投影，垂直或离开时不做平移。
  *
  * @param t           目标采样时刻 (ms)
  * @param timesHours  样本时刻数组（等间隔，ms）

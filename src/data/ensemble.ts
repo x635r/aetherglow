@@ -3,19 +3,10 @@
  * ===========================================================================
  * 这是本项目唯一**真正统计意义上**的概率来源。
  *
- * 为什么值得做：此前 `dual.burnProbability` 是对单个确定性预报做一条逻辑斯蒂
- * 曲线得到的启发式映射（`calibration = 0`）。集合预报给出的是完全不同性质的量：
- * 50 个扰动初值/物理过程成员各自跑一遍，**落在"能烧"区间的成员比例**
- * 给出一个有物理依据的原始集合频率；它仍需用独立观测做可靠性校准，
- * 不能直接宣称为现实世界的准确概率。
- *
  * 实现要点：
- *  · 只取近场 3 环（0/30/80km）—— 烧不烧主要由头顶和近处云幕决定，
- *    远环的作用已在主引擎的光路积分里体现，不必再进集合
- *  · 只取 6 个标量（低/中/高云量、直射、散射、降水）—— 50 成员 × 6 变量 × 3 环
- *    约 141KB，1.2s，可接受
- *  · 每个成员跑一套**轻量**评分（不是完整 predictSunset：那要 31 帧 × 7 层 × 6 环，
- *    50 成员会到 2 秒以上）。轻量评分保留最关键的四个乘子：
+ *  · 只取近场 3 环（0/30/80km）
+ *  · 只取 6 个标量（低/中/高云量、直射、散射、降水）
+ *  · 每个成员跑一套轻量评分，保留最关键的四个乘子：
  *    云幕质量 × 受光 × 有效照明 × 近场权重
  *  · 最终概率 = 成员中"轻量分 ≥ 小烧门槛"的比例
  *
@@ -29,6 +20,10 @@ import { CLOUD_OVERLAP_DECORR_KM, cloudLitFactor } from '../engine/optics';
 import type { SunMode } from '../engine/types';
 
 const ENSEMBLE_BASE = 'https://ensemble-api.open-meteo.com/v1/ensemble';
+const ENSEMBLE_TIMEOUT_MS = 15_000;
+
+/** 近场三环的加权系数（0km 0.6 / 30km 0.28 / 80km 0.12） */
+const RING_W = [0.6, 0.28, 0.12] as const;
 
 /**
  * **调用成本（实测，极其重要）**
@@ -36,11 +31,6 @@ const ENSEMBLE_BASE = 'https://ensemble-api.open-meteo.com/v1/ensemble';
  * 一次「3 环 × 6 变量 × 50 成员」的请求会被计费 **91.8 个配额单位**
  * （`x-ratelimit-cost: 91.8`），而免费额度是 **600 单位/分钟** ——
  * 也就是**每分钟只能发起约 6 次集合请求**。
- *
- * 因此集合概率**绝不能**在每次查询/每次拖动时都拉取：
- *  · 走 localStorage 缓存，TTL 30 分钟（集合本身 6 小时才更新一次）
- *  · in-flight 去重：同一 key 并发只发一次
- *  · 失败时静默返回 null，由上层退回确定性估计，不重试轰炸
  */
 const ENS_CACHE_PREFIX = 'aetherglow:ens:v1:';
 const ENS_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -52,15 +42,50 @@ let quotaResetAt = 0;
 /** 进入冷却的时间戳（429 后） */
 let cooldownUntil = 0;
 
+/** 显式判空的数字响应头读取，避免 CORS 未暴露头时 `Number(null) === 0` */
+function readHeaderNum(headers: Headers, name: string): number | null {
+  const raw = headers.get(name);
+  if (raw == null || raw.trim() === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * 带超时的 fetch（兼容 Node 18 与浏览器）。
+ * 始终使用本地 AbortController 实施超时中止（若传入外部 signal 则一并转发）。
+ */
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<Response> {
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  const ac = new AbortController();
+  let timedOut = false;
+  const onAbort = () => ac.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ac.abort();
+  }, timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ac.signal });
+  } catch (err) {
+    if (timedOut && !signal?.aborted) {
+      throw new Error(`Ensemble timeout (>${timeoutMs}ms)`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
 /**
  * 是否应该跳过集合请求。
  *
- * **这是保护主预测的必要措施**：集合与主预测共用同一份分钟级配额。
- * 实测一次集合吃 91.8 单位，如果连续查几个城市就会把额度打光，
- * 而此时主预测的 `/v1/forecast` 也会 429 —— 用户会看到"数据请求失败"，
- * 却不知道是被一个"附加功能"拖垮的。
- *
- * 所以：剩余额度不足 1.5 倍成本、或处于冷却期时，直接跳过集合。
+ * 保护主预测：剩余额度不足 1.2 倍单次成本、或处于冷却期时，直接跳过集合。
  */
 function shouldSkipEnsemble(): boolean {
   const now = Date.now();
@@ -70,13 +95,7 @@ function shouldSkipEnsemble(): boolean {
 }
 
 /**
- * 单次集合请求的配额成本（实测，**按 变量数 × 环数 × 成员** 累计）
- *
- *  · 6 变量 × 3 环 × 50 成员 = **91.8**
- *  · 1 变量 × 3 环 × 50 成员 = **15.3**
- *
- * 即 `cost = 0.102 × 变量数 × 环数 × 成员数`。所以省成本有两条路：
- * 减少环数、减少变量数（两者都线性）。
+ * 单次集合请求的配额成本（实测：3 环 × 50 成员 = **91.8** 单位，主要随环数 × 成员数扩展）
  */
 export const ENSEMBLE_QUOTA_COST = 91.8;
 /** 成本模型系数（实测拟合） */
@@ -84,28 +103,18 @@ export const ENSEMBLE_COST_COEFF = 0.102;
 
 /**
  * 集合预报的**历史窗口只有约 3 天**。
- *
- * 实测：2026-10-20 请求返回 200 但 24/24 全 null；2026-11-02 起才有数据。
- * 集合 API 是"预报"而非"再分析"，不像 forecast API 能回看两年。
- * 因此：历史日期（超过 ~3 天前）的集合概率必然为 null，这是预期行为，
- * 不是错误 —— 上层 UI 不显示集合行即可。
+ * 超过 ~3 天前的历史日期集合 API 返回全 null，直接拦截以避免白烧 91.8 配额单位。
  */
 export const ENSEMBLE_HISTORY_DAYS = 3;
 /** Open-Meteo 免费额度（单位/分钟） */
 export const ENSEMBLE_QUOTA_PER_MIN = 600;
 
 /**
- * 配额耗尽的处理契约
- * ------------------
- * 实测：成本按 **环数 × 成员数** 计（3 环 × 50 成员 = 91.8），**与变量数无关** ——
- * 只请求 1 个变量也是 91.8。所以"少要几个变量"省不了钱，只有"少要几个环"
- * 或"少要几个成员"才行。
- *
- * 另外实测：一旦 `x-ratelimit-remaining` 归零，后续请求全部 429，
- * 且**错误响应不携带 cost 头**。这意味着：
- *  · 绝不能把集合请求放在主流程的关键路径上（已改为异步追加）
- *  · 429 时不要重试（额度是分钟级的，立刻重试只会继续吃 429）
- *  · 缓存 TTL 30 分钟是"经济性"约束，不只是性能优化
+ * 配额耗尽的处理契约：
+ *  · 成本主要由环数 × 成员数决定（3 环 × 50 成员 ≈ 91.8）
+ *  · 绝不能把集合请求放在主流程的关键路径上（异步追加）
+ *  · 429 时不重试，进入冷却期
+ *  · 缓存 TTL 30 分钟
  */
 export const ENSEMBLE_COST_BY_RINGS_MEMBERS = 'cost ≈ rings × members';
 
@@ -135,13 +144,7 @@ export interface EnsembleProbability {
   source: 'ecmwf-ensemble' | 'gfs-ensemble';
   /**
    * 各成员"最亮时刻"相对事件时刻的分钟偏移分布（p10/p50/p90）。
-   *
-   * 这对摄影决策比"概率"更直接：如果成员们的峰值时刻集中在 −4~+2 分钟，
-   * 说明时间窗很确定；如果分散在 −18~+30，说明云场演化不确定，
-   * 摄影师应该更早到场并多待一会儿。
-   *
-   * 只统计**真的出现过可分辨峰值**（peak > 0）的成员；全体晴空时
-   * 三者均为 NaN，UI 应隐藏该行（绝不显示伪造的 0 偏移）。
+   * 全体晴空时三者均为 NaN，UI 应隐藏该行。
    */
   peakOffsetP10: number;
   peakOffsetP50: number;
@@ -149,13 +152,28 @@ export interface EnsembleProbability {
 }
 
 interface EnsHourly {
-  time: string[];
-  [key: string]: Array<number | null> | string[];
+  time: Array<string | number>;
+  [key: string]: Array<number | null> | Array<string | number>;
 }
 
-/** 把 `2026-11-04T17:00` 按指定偏移解析成 UTC ms */
-function isoToUtcMs(iso: string, offsetSeconds: number): number {
-  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(iso);
+/** 规范化从缓存读回的 EnsembleProbability（恢复 JSON 序列化为 null 的 NaN 偏移量） */
+function normalizeEnsemble(v: EnsembleProbability): EnsembleProbability {
+  const norm = (x: unknown): number =>
+    typeof x === 'number' && Number.isFinite(x) ? x : Number.NaN;
+  return {
+    ...v,
+    peakOffsetP10: norm(v.peakOffsetP10),
+    peakOffsetP50: norm(v.peakOffsetP50),
+    peakOffsetP90: norm(v.peakOffsetP90),
+  };
+}
+
+/** 把 `2026-11-04T17:00` 按指定偏移解析成 UTC ms（兼容 unixtime 数字） */
+function isoToUtcMs(raw: string | number, offsetSeconds: number): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw * 1000 : Number.NaN;
+  }
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(raw);
   if (!m) return Number.NaN;
   return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) - offsetSeconds * 1000;
 }
@@ -177,11 +195,19 @@ function interp(xs: number[], ys: number[], x: number): number {
   return ys[lo] + ((x - xs[lo]) / span) * (ys[hi] - ys[lo]);
 }
 
+/** R-7 线性插值分位数 */
+function quantileR7(sorted: number[], p: number): number {
+  if (!sorted.length) return Number.NaN;
+  const idx = p * (sorted.length - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  return lo === hi ? sorted[lo] : sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+}
+
 /** 云量偏好：薄云可满铺、厚云需缝隙。与主引擎的 ROLE_OPTIMUM_* 同源但更简化。 */
 function deckQuality(cover01: number, role: 'low' | 'mid' | 'golden' | 'high'): number {
   const c = clamp(cover01, 0, 1);
   if (c <= 0.03) return 0;
-  // 低云是遮挡物（需要缝隙）；高云是画布（满铺也好）
   const optimum = role === 'low' ? 0.20 : role === 'mid' ? 0.42 : role === 'golden' ? 0.55 : 0.72;
   const sigma = role === 'low' ? 0.22 : role === 'mid' ? 0.26 : role === 'golden' ? 0.30 : 0.32;
   const pref = Math.exp(-0.5 * Math.pow((c - optimum) / sigma, 2));
@@ -193,19 +219,7 @@ function deckQuality(cover01: number, role: 'low' | 'mid' | 'golden' | 'high'): 
 const ENS_ROLE_WEIGHT = { low: 0.10, mid: 0.24, golden: 0.66, high: 0.46 } as const;
 
 /**
- * 单个成员的轻量评分。返回 0~1 的"能烧程度"。
- *
- * 刻意保留的物理（与主引擎同源）：
- *  · 各层受光由 `cloudLitFactor` 给出（地影线几何，与主引擎同一函数）
- *  · 云幕质量用与主引擎同款的钟形覆盖率偏好（薄云可满铺、厚云需缝隙）
- *  · **角色并集**合成（1 − Π(1−s)），避免重复计算天空面积
- *  · **整层阴天**与**低云锁死**两条否决判据（与 frameGuardsOf 同阈值）
- *
- * 刻意省略：光路逐环积分、光谱、地形、云墙。这些在 50 个成员上太贵，
- * 且对"会不会烧"这个二元问题的边际贡献远小于云量本身。
- *
- * **必须 export**：测试直接复用这份生产实现，不允许在测试里复制一份
- * （上一版复制件与生产代码漂移后仍在用旧的独立并集公式）。
+ * 单个成员的轻量评分。返回 0~1.3 的"能烧程度"。
  */
 export function memberScore(
   low: number,
@@ -217,22 +231,18 @@ export function memberScore(
   precip: number,
   altDeg: number,
 ): number {
+  const litLow = cloudLitFactor(LEVEL_BY_KEY['850'].nominalM, altDeg, 'low');
   const litMid = cloudLitFactor(LEVEL_BY_KEY['700'].nominalM, altDeg, 'mid');
   const litGolden = cloudLitFactor(LEVEL_BY_KEY['600'].nominalM, altDeg, 'golden');
   const litHigh = cloudLitFactor(LEVEL_BY_KEY['300'].nominalM, altDeg, 'high');
 
   // 该层「被点亮且看得见的那部分天空占比」
-  const sLow = deckQuality(low, 'low') * 1;
+  const sLow = deckQuality(low, 'low') * litLow;
   const sMid = deckQuality(mid, 'mid') * litMid;
   const sGolden = deckQuality(golden, 'golden') * litGolden;
   const sHigh = deckQuality(high, 'high') * litHigh;
 
   // 角色内指数-随机重叠（与主引擎 `combinedCloudCover` 同源）
-  //
-  // 上一版用 `1 − Π(1−s)`（独立并集），等价于假设同角色各层完全随机重叠。
-  // 但黄金层的 600/500 只差 1.3km、高云四层差 1.2–2.6km，都接近
-  // 去相关长度 L_cf≈1.43km，真实重叠度远高于随机 —— 独立并集会高估
-  // 发光面积，进而让集合概率虚高。
   const errOverlap = (a: number, b: number, dzKm: number): number => {
     const alpha = Math.exp(-Math.max(dzKm, 0) / CLOUD_OVERLAP_DECORR_KM);
     return alpha * Math.max(a, b) + (1 - alpha) * (a + b - a * b);
@@ -246,13 +256,11 @@ export function memberScore(
   sum /= 1.25;
 
   // ── 否决判据（阈值与 frameGuardsOf 完全一致）──
-  // 整层阴天：700→400 全部接近满铺，云幕互相遮挡、没有受光面
   const overcast = mid > 0.85 && golden > 0.8 && high > 0.85;
   if (overcast) sum *= 0.26;
-  // 低云锁死：低云满铺且观测者在其下（集合模式按地面机位处理）
   else if (low > 0.8) sum *= 0.3;
 
-  // 直射/散射比：地面实测，用来判断此刻是否"有直射光可用来点亮云"
+  // 直射/散射比
   const beamTotal = direct + diffuse;
   const directShare = beamTotal > 5 ? clamp(direct / beamTotal, 0, 1) : 0.5;
   const beamFactor = 0.8 + 0.4 * directShare;
@@ -270,47 +278,45 @@ export interface EnsembleOptions {
   /** 太阳高度角随时间变化的采样函数（由调用方提供，避免重复实现天文算法） */
   altitudeAt: (timeMs: number) => number;
   tzOffsetSeconds: number;
-  /**
-   * 事件时刻的太阳方位角（度）。
-   *
-   * **必须由调用方传入**。上一版把采样方位硬编码成 `250`（西南偏西），
-   * 于是：
-   *   · 朝霞（日出方位 60°–115°）实际采样的是背对太阳的方向
-   *   · 高纬夏季日落（方位 300°–320°）同样偏 50° 以上
-   * 30km 处偏 90° 相当于在完全不同的天空采样 —— 集合概率没有意义。
-   */
+  /** 事件时刻的太阳方位角（度） */
   azimuthDeg: number;
-  /** 采样步长（分钟），默认 10 —— 集合评分比主引擎粗，不需要 2 分钟 */
+  /** 采样步长（分钟），默认 10 */
   stepMin?: number;
+  /** 强制忽略本地缓存 */
+  force?: boolean;
 }
 
 /**
  * 拉取集合预报并计算「烧」的概率。
  *
- * @returns 概率与分位数；任何失败（网络、解析、成员全空）都返回 null，
- *          由调用方退回确定性估计。
+ * @returns 概率与分位数；任何失败（网络、解析、成员全空、超出历史/预报窗口）都返回 null。
  */
 export async function fetchEnsembleProbability(
   opts: EnsembleOptions,
   signal?: AbortSignal,
 ): Promise<EnsembleProbability | null> {
-  const { point, eventMs } = opts;
+  const { point, eventMs, mode, force } = opts;
+  if (!Number.isFinite(eventMs)) return null;
 
-  // 缓存 / 去重（集合请求昂贵，见 ENSEMBLE_QUOTA_COST 注释）
-  const cacheKey = `${ENS_CACHE_PREFIX}${point.lat.toFixed(3)}|${point.lon.toFixed(3)}|${new Date(eventMs).toISOString().slice(0, 13)}`;
-  try {
-    const raw = localStorage.getItem(cacheKey);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { t: number; v: EnsembleProbability };
-      if (Date.now() - parsed.t < ENS_CACHE_TTL_MS) return parsed.v;
-      localStorage.removeItem(cacheKey);
+  // 缓存键纳入 mode 并使用 toFixed(4) 与主缓存对齐
+  const cacheKey = `${ENS_CACHE_PREFIX}${point.lat.toFixed(4)}|${point.lon.toFixed(4)}|${mode}|${new Date(eventMs).toISOString().slice(0, 13)}`;
+  if (!force) {
+    try {
+      const raw = localStorage.getItem(cacheKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { t: number; v: EnsembleProbability };
+        if (parsed && typeof parsed.t === 'number' && parsed.v && Date.now() - parsed.t < ENS_CACHE_TTL_MS) {
+          return normalizeEnsemble(parsed.v);
+        }
+        localStorage.removeItem(cacheKey);
+      }
+    } catch {
+      /* 无缓存也能跑 */
     }
-  } catch {
-    /* 无缓存也能跑 */
   }
-  // 与主数据请求一致：可取消调用不共享 Promise，避免一次取消连带中止
-  // 其他查询；无 signal 的重复调用仍可安全复用昂贵的集合请求。
-  const shared = !signal;
+
+  // 可取消调用或强制刷新不共享 in-flight Promise
+  const shared = !signal && !force;
   const existing = shared ? ensInflight.get(cacheKey) : undefined;
   if (existing) return existing;
 
@@ -337,18 +343,24 @@ async function fetchEnsembleProbabilityUncached(
   opts: EnsembleOptions,
   signal?: AbortSignal,
 ): Promise<EnsembleProbability | null> {
+  const { point, eventMs, altitudeAt, tzOffsetSeconds } = opts;
+  if (!Number.isFinite(eventMs)) return null;
+  const now = Date.now();
+  const dayMs = 86400000;
+  if (now - eventMs > ENSEMBLE_HISTORY_DAYS * dayMs) return null;
+  if (eventMs - now > 15 * dayMs) return null;
   if (shouldSkipEnsemble()) return null;
 
-  const { point, eventMs, altitudeAt, tzOffsetSeconds } = opts;
   const stepMin = opts.stepMin ?? 10;
 
-  // 集合 API 需要与主请求相同的日期窗（事件时刻 ±1 天）
-  const dayMs = 86400000;
+  // 集合 API 日期窗（事件时刻 ±1 天，endDate 钳制至今天 +15 天）
   const iso = (t: number) => new Date(t).toISOString().slice(0, 10);
   const startDate = iso(eventMs - dayMs);
-  const endDate = iso(eventMs + dayMs * 0.5);
+  const maxEndDate = iso(now + 15 * dayMs);
+  const rawEndDate = iso(eventMs + dayMs);
+  const endDate = rawEndDate > maxEndDate ? maxEndDate : rawEndDate;
 
-  // 球面大圆铺近场环（与主引擎同款公式，避免引入依赖）
+  // 球面大圆铺近场环
   const D = Math.PI / 180;
   const dest = (lat1: number, lon1: number, brg: number, distKm: number) => {
     const d = distKm / 6371.0088;
@@ -362,8 +374,6 @@ async function fetchEnsembleProbabilityUncached(
     return [p2 / D, ((l2 / D + 540) % 360) - 180] as const;
   };
 
-  // 用事件时刻的**真实太阳方位角**铺环。
-  // 上一版写死 250°（西南偏西），朝霞与高纬夏季日落完全采错方向。
   const azimuth = Number.isFinite(opts.azimuthDeg) ? opts.azimuthDeg : 250;
   const pts = ENS_RINGS.map((d) => (d === 0 ? ([point.lat, point.lon] as const) : dest(point.lat, point.lon, azimuth, d)));
 
@@ -375,22 +385,29 @@ async function fetchEnsembleProbabilityUncached(
     start_date: startDate,
     end_date: endDate,
     timezone: 'auto',
+    timeformat: 'unixtime',
   });
 
   let raw: unknown;
   try {
-    const res = await fetch(`${ENSEMBLE_BASE}?${q}`, { headers: { Accept: 'application/json' }, signal });
+    const res = await fetchWithTimeout(
+      `${ENSEMBLE_BASE}?${q}`,
+      { headers: { Accept: 'application/json' } },
+      ENSEMBLE_TIMEOUT_MS,
+      signal,
+    );
 
-    // 从响应头读取配额状态，供后续请求决策
-    const remain = Number(res.headers.get('x-ratelimit-remaining'));
-    if (Number.isFinite(remain)) quotaRemaining = remain;
-    const reset = Number(res.headers.get('x-ratelimit-reset'));
-    if (Number.isFinite(reset) && reset > 0) {
-      // reset 是 epoch 秒
+    // 使用 readHeaderNum 避免 CORS 环境下 Number(null) === 0 误判
+    const remain = readHeaderNum(res.headers, 'x-ratelimit-remaining');
+    const reset = readHeaderNum(res.headers, 'x-ratelimit-reset');
+    if (remain != null) quotaRemaining = remain;
+    if (reset != null && reset > 0) {
       quotaResetAt = reset > 1e12 ? reset : reset * 1000;
+    } else if (remain != null) {
+      quotaResetAt = Date.now() + 60_000;
     }
+
     if (!res.ok) {
-      // 429：进入冷却，绝不在分钟内重试（额度是分钟级窗口）
       if (res.status === 429) {
         cooldownUntil = Date.now() + 65_000;
         quotaRemaining = 0;
@@ -408,20 +425,32 @@ async function fetchEnsembleProbabilityUncached(
   if (!hourly || !Array.isArray(hourly.time)) return null;
 
   const offset = Number.isFinite(first?.utc_offset_seconds) ? (first!.utc_offset_seconds as number) : tzOffsetSeconds;
-  const times = hourly.time.map((t) => isoToUtcMs(t, offset)).filter(Number.isFinite);
-  if (!times.length) return null;
 
-  // **每环必须用自己的时间轴**（审查 P1）：`timezone: 'auto'` 下各环按
-  // 当地时区返回本地时间串与各自的 `utc_offset_seconds`。上一版所有环
-  // 都复用首环的 times —— 环跨时区时（450km 可跨 1 个时区）远端云场
-  // 被整体平移 1 小时，黄昏窗口完全错位。
-  const timesPerRing: number[][] = ENS_RINGS.map((_, ri) => {
+  // 解析每个环的有效 (timestamp, rawIndex) 对，保证时间轴与变量序列严格同索引对应
+  const extractRingTimeAxis = (
+    h: EnsHourly | undefined,
+    off: number,
+  ): { times: number[]; indices: number[] } | null => {
+    if (!h || !Array.isArray(h.time)) return null;
+    const ts: number[] = [];
+    const idx: number[] = [];
+    for (let i = 0; i < h.time.length; i++) {
+      const ms = isoToUtcMs(h.time[i], off);
+      if (Number.isFinite(ms)) {
+        ts.push(ms);
+        idx.push(i);
+      }
+    }
+    return ts.length ? { times: ts, indices: idx } : null;
+  };
+
+  const firstAxis = extractRingTimeAxis(hourly, offset);
+  if (!firstAxis) return null;
+
+  const axisPerRing: Array<{ times: number[]; indices: number[] }> = ENS_RINGS.map((_, ri) => {
     const resp = arr[ri] as { hourly?: EnsHourly; utc_offset_seconds?: number } | undefined;
-    const h = resp?.hourly;
-    if (!h || !Array.isArray(h.time)) return times; // 缺环：时间轴占位，序列全 NaN 后成员会被判不可用
     const off = Number.isFinite(resp?.utc_offset_seconds) ? (resp!.utc_offset_seconds as number) : offset;
-    const ts = h.time.map((t) => isoToUtcMs(t, off)).filter(Number.isFinite);
-    return ts.length ? ts : times;
+    return extractRingTimeAxis(resp?.hourly, off) ?? firstAxis;
   });
 
   // 找出成员编号
@@ -436,13 +465,14 @@ async function fetchEnsembleProbabilityUncached(
   const seriesOf = (base: string, member: string, ringIdx: number): number[] => {
     const resp = arr[ringIdx] as { hourly?: EnsHourly } | undefined;
     const h = resp?.hourly;
-    const axis = timesPerRing[ringIdx] ?? times;
-    if (!h) return axis.map(() => Number.NaN);
+    const axis = axisPerRing[ringIdx] ?? firstAxis;
+    if (!h) return axis.indices.map(() => Number.NaN);
+    // 严禁回退控制成员 h[base]：缺失成员返回 NaN 由 usable 判定剔除，避免人为收窄离散度
     const key = `${base}_member${member}`;
-    const a = h[key] ?? h[base];
-    if (!Array.isArray(a)) return axis.map(() => Number.NaN);
-    return axis.map((_t, i) => {
-      const v = (a as Array<number | null>)[i];
+    const a = h[key];
+    if (!Array.isArray(a)) return axis.indices.map(() => Number.NaN);
+    return axis.indices.map((rawIdx) => {
+      const v = (a as Array<number | null>)[rawIdx];
       return typeof v === 'number' && Number.isFinite(v) ? v : Number.NaN;
     });
   };
@@ -451,13 +481,6 @@ async function fetchEnsembleProbabilityUncached(
   const fromMs = eventMs + TIMELINE_START_MIN * 60000;
   const toMs = eventMs + TIMELINE_END_MIN * 60000;
 
-  // ── 性能：把「成员 × 环 × 变量」的序列**一次性取出** ──
-  //
-  // 上一版在 `for (t = fromMs; t <= toMs; ...)` 内层循环里反复调用
-  // `seriesOf(...)`：每个成员 7 个时刻 × 3 环 × 6 变量 = 126 次调用，
-  // 每次都要跑一遍 `times.map()` 重建整个数组（24 元素），合计约 6,300 次
-  // 数组分配 / 成员。50 个成员就是 30 万次 —— 纯浪费。
-  // 现在按「成员 × 环」预取 6 条序列，时间循环里只做插值。
   type RingSeries = {
     low: number[];
     mid: number[];
@@ -482,15 +505,6 @@ async function fetchEnsembleProbabilityUncached(
     seriesByMember.set(member, perRing);
   }
 
-  // ── 概率的分子/分母必须同源 ──
-  //
-  // 上一版只把 `peak > 0` 的成员推进 `peaks`，于是**晴空成员被从分母剔除**：
-  //   · 40 个成员报晴空（peak=0）+ 10 个报有烧 → 真实概率 20%，
-  //     代码算出 10/10 = **100%**
-  //   · 46 晴空 + 4 有烧 → `peaks.length < 5` 直接返回 null（白丢一次昂贵请求）
-  //
-  // 正确分母是「所有**可用**成员」—— 只要该成员在窗口内至少有一个时刻数据完整，
-  // 它的 peak 就是 0 也是有效观测（"这个成员认为不会烧"）。
   const peakScores: number[] = [];
   const peakOffsets: number[] = [];
   let unusableMembers = 0;
@@ -502,13 +516,11 @@ async function fetchEnsembleProbabilityUncached(
     let hasValidTimeStep = false;
 
     for (let t = fromMs; t <= toMs; t += stepMin * 60000) {
-      // 近场三环的加权平均（0km 0.6 / 30km 0.28 / 80km 0.12）
-      const ringW = [0.6, 0.28, 0.12];
       let low = 0, mid = 0, high = 0, direct = 0, diffuse = 0, precip = 0, wsum = 0;
       let usable = true;
       for (let ri = 0; ri < ENS_RINGS.length; ri++) {
         const s = perRing[ri];
-        const tx = timesPerRing[ri] ?? times;
+        const tx = axisPerRing[ri].times;
         const vLow = interp(tx, s.low, t);
         const vMid = interp(tx, s.mid, t);
         const vHigh = interp(tx, s.high, t);
@@ -516,31 +528,21 @@ async function fetchEnsembleProbabilityUncached(
           usable = false;
           break;
         }
-        low += (vLow / 100) * ringW[ri];
-        mid += (vMid / 100) * ringW[ri];
-        high += (vHigh / 100) * ringW[ri];
+        const w = RING_W[ri];
+        low += (vLow / 100) * w;
+        mid += (vMid / 100) * w;
+        high += (vHigh / 100) * w;
         const vDir = interp(tx, s.direct, t);
         const vDif = interp(tx, s.diffuse, t);
         const vPre = interp(tx, s.precip, t);
-        direct += (Number.isFinite(vDir) ? vDir : 0) * ringW[ri];
-        diffuse += (Number.isFinite(vDif) ? vDif : 0) * ringW[ri];
-        precip += (Number.isFinite(vPre) ? vPre : 0) * ringW[ri];
-        wsum += ringW[ri];
+        direct += (Number.isFinite(vDir) ? vDir : 0) * w;
+        diffuse += (Number.isFinite(vDif) ? vDif : 0) * w;
+        precip += (Number.isFinite(vPre) ? vPre : 0) * w;
+        wsum += w;
       }
       if (!usable || wsum <= 0) continue;
       hasValidTimeStep = true;
 
-      // 集合只给 low/mid/high 三层聚合覆盖率。
-      //
-      // **云量是面积占比，不是可以按比例切分的质量**（P0 修复）。
-      // 上一版写 `midOnly = mid * 0.3` / `goldenCover = mid * 0.7`，于是
-      // 传进 memberScore 的 mid 恒 ≤0.30、golden 恒 ≤0.70 —— 使
-      // `overcast = mid > 0.85 && golden > 0.8 && high > 0.85` **数学上永不成立**，
-      // 整层阴天否决彻底失效。沙盒实测：100% 中高云满铺得 0.7893（大烧），
-      // 正确应为 0.1358（无烧）。
-      //
-      // 中云满铺意味着 700 与 600hPa 的覆盖率**都**接近 1.0，所以
-      // mid 与 golden 都取真实中云覆盖率。
       const midCover = mid / wsum;
       const goldenCover = midCover;
       const highCover = high / wsum;
@@ -561,55 +563,37 @@ async function fetchEnsembleProbabilityUncached(
       }
     }
 
-    // 关键：**任何**有过有效时刻的成员都计入分母，peak=0 也要计入
     if (hasValidTimeStep) {
       peakScores.push(peak);
-      // 峰值时刻分布只统计**真的出现过最亮时刻**的成员（审查 P1）：
-      // peak=0 的成员每一帧都是 0，argmax 是构造产物（恒为窗口起点），
-      // 把它计入会让分布在中部凭空堆出一根假峰。
       if (peak > 0) peakOffsets.push(peakOffset);
     } else {
       unusableMembers++;
     }
   }
 
-  // 至少要有一半成员可用，概率才有统计意义。
-  // 上一版要求 5 个**有正分**的成员，会把"全体一致认为不烧"这种
-  // 最可靠的情形误判为"数据不足"。
   const totalMembers = members.length;
   if (peakScores.length < Math.max(5, Math.ceil(totalMembers * 0.5))) return null;
   if (unusableMembers > totalMembers * 0.5) return null;
 
   const sortedPeaks = [...peakScores].sort((a, b) => a - b);
-  const qtl = (p: number) => sortedPeaks[Math.min(sortedPeaks.length - 1, Math.floor(p * sortedPeaks.length))];
-
   const sortedOffsets = [...peakOffsets].sort((a, b) => a - b);
-  // 没有任何成员出现过可分辨峰值（全体晴空）时，时刻分布不存在 → NaN，
-  // 由 UI 隐藏该行，绝不编一个 0 出来。
-  const oq = (p: number) =>
-    sortedOffsets.length
-      ? sortedOffsets[Math.min(sortedOffsets.length - 1, Math.floor(p * sortedOffsets.length))]
-      : Number.NaN;
 
-  // "能烧"门槛。
-  //
-  // 标定依据：修复否决判据后，用 8 个城市实测分布反解 ——
-  // 干净好天气（45% 黄金层 + 薄卷云）的 p50 落在 0.45~0.65；
-  // 整层阴天经 ×0.26 后 p50 < 0.10。取 0.28 使二者清晰分离。
   const BURN_THRESHOLD = 0.28;
   const probability = peakScores.filter((v) => v >= BURN_THRESHOLD).length / peakScores.length;
 
+  const oq10 = quantileR7(sortedOffsets, 0.1);
+  const oq50 = quantileR7(sortedOffsets, 0.5);
+  const oq90 = quantileR7(sortedOffsets, 0.9);
+
   return {
     probability,
-    // `members` 现在等于**真正参与统计的成员数**（含 peak=0 的晴空成员），
-    // 与 probability 的分母严格一致。
     members: peakScores.length,
-    p10: qtl(0.1),
-    p50: qtl(0.5),
-    p90: qtl(0.9),
+    p10: quantileR7(sortedPeaks, 0.1),
+    p50: quantileR7(sortedPeaks, 0.5),
+    p90: quantileR7(sortedPeaks, 0.9),
     source: 'ecmwf-ensemble',
-    peakOffsetP10: Math.round(oq(0.1)),
-    peakOffsetP50: Math.round(oq(0.5)),
-    peakOffsetP90: Math.round(oq(0.9)),
+    peakOffsetP10: Number.isFinite(oq10) ? Math.round(oq10) : Number.NaN,
+    peakOffsetP50: Number.isFinite(oq50) ? Math.round(oq50) : Number.NaN,
+    peakOffsetP90: Number.isFinite(oq90) ? Math.round(oq90) : Number.NaN,
   };
 }
