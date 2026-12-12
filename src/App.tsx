@@ -24,12 +24,12 @@ export default function App() {
   const promote = (m: ModelId) => setQuery({ primaryModel: m });
 
   return (
-    <div className="grain relative min-h-screen bg-[#04060c] text-slate-100">
+    <div className="grain app-shell relative min-h-screen text-slate-100">
       <Aurora accent={theme.accent} secondary={theme.to} />
 
       <TopBar />
 
-      <main className="relative z-10 mx-auto max-w-[1560px] px-3 pb-16 pt-3 sm:px-5 sm:pt-4">
+      <main className="relative z-10 mx-auto max-w-[1440px] px-4 pb-20 pt-5 sm:px-6 sm:pt-6 lg:px-8">
         {status === 'error' && (
           <ErrorBanner
             message={error}
@@ -56,30 +56,21 @@ export default function App() {
           </div>
         )}
 
-        {/* Bento Grid：12 列栅格，移动端单列 */}
-        <div className="grid grid-cols-1 gap-3 sm:gap-3.5 lg:grid-cols-12">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
           {p ? (
             <>
-              {/* Row 1: Hero 主卡（全宽） */}
-              <div className="col-span-full xl:col-span-12">
-                <HeroScore p={p} />
-              </div>
+              <div className="col-span-full"><HeroScore p={p} /></div>
 
-              {/* Row 2: 一体化光线追踪工作台 —— 左剖面 8 列 + 右云廓线 4 列。
-                  第四轮重设计：这两张卡展示的是**同一套 10 层等压面数据**，
-                  却被拆成坐标轴正交的两张卡。现在并排等宽对齐，
-                  剖面图上的某层可以直接横向读到右侧的云量与受光率。 */}
+              <SectionHeading index="01" title="看见光的路径" caption="从云的高度到地平线的遮挡，理解霞光如何抵达镜头。" />
               <RayMarchCard />
               <CloudProfileCard p={p} />
 
-              {/* Row 3: 时间轴 7 列 + 战术 5 列 */}
+              <SectionHeading index="02" title="决定何时出发" caption="把分钟级变化转译成时间、方位、焦段和机位。" />
               <TimelineCard p={p} />
               <TacticalCard p={p} />
 
-              {/* Row 4: 光谱 / 物理拆解 / 多源一致性 —— 分段切换，渐进披露 */}
+              <SectionHeading index="03" title="理解预测的依据" caption="光谱、逐层贡献与多源差异，都保留可追溯的证据。" />
               <DiagnosticsStudio p={p} models={query.models} onPromote={promote} />
-
-              {/* Row 5: 区域热力 + 方法说明 */}
               <SkyMapCard p={p} />
               <MethodCard />
             </>
@@ -90,6 +81,19 @@ export default function App() {
 
         <Footer />
       </main>
+    </div>
+  );
+}
+
+function SectionHeading({ index, title, caption }: { index: string; title: string; caption: string }) {
+  return (
+    <div className="section-heading col-span-full">
+      <span className="section-index">{index}</span>
+      <div>
+        <h2>{title}</h2>
+        <p>{caption}</p>
+      </div>
+      <span className="section-rule" aria-hidden="true" />
     </div>
   );
 }
@@ -256,7 +260,7 @@ function MethodCard() {
   );
 
   return (
-    <section className="glass col-span-full xl:col-span-8 p-4 sm:p-5">
+    <section className="glass method-card col-span-full p-4 sm:p-5">
       <div className="flex items-start justify-between gap-3">
         <div>
           <h2 className="bento-title">物理管线 · 五步</h2>

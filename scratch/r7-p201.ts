@@ -14,7 +14,7 @@ function bundleWithTemp(tempC: Partial<Record<LevelKey, number>>): ForecastBundl
       for (const s of r.samples) {
         s.levelTempC = { ...(tempC as Record<LevelKey, number>) };
         // RH 也要给：冰云需要近饱和
-        s.levelRelHumidity = Object.fromEntries(LEVEL_KEYS.map((k) => [k, 75])) as never;
+        s.levelHumidity = Object.fromEntries(LEVEL_KEYS.map((k) => [k, 75]));
       }
     }
   }

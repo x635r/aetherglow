@@ -235,9 +235,9 @@ function GaugeSvg({
       </text>
       {/*
         scale 恒为 1.217（viewBox 92 → 固定展示 112px）：
-        fontSize 9 → 实际 11.0px，正好压在底线上。
+        fontSize 9.1 → 实际约 11.1px，避免浮点换算跌破底线。
       */}
-      <text x={cx} y={cy + 12} textAnchor="middle" fontSize="9" fill="rgba(160,180,205,0.8)" fontFamily="JetBrains Mono, monospace">
+      <text x={cx} y={cy + 12} textAnchor="middle" fontSize="9.1" fill="rgba(160,180,205,0.8)" fontFamily="JetBrains Mono, monospace">
         {label} · {sub}
       </text>
     </svg>

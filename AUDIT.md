@@ -9,11 +9,11 @@
 
 | 项 | 值 |
 | --- | --- |
-| 代码状态 | `7169761`（第七轮审查修复后）· 本文档提交 `24575c9` |
+| 代码状态 | 第八轮审查修复工作树（审查基线 `main @ 556c3da`，尚未提交） |
 | 类型 | 纯前端（无后端、无数据库、无 Key） |
-| 代码量 | 84 个跟踪文件 / 23,377 行 |
-| 测试 | 11 文件 / **323 项**，全通过 |
-| 构建 | `dist` 496 KB；JS 452.59 kB / gzip **157.88 kB** |
+| 代码量 | 主引擎约 3.5k 行；文件清单以 `git ls-files` 为准 |
+| 测试 | 13 文件 / **348 项**，全通过 |
+| 构建 | JS 455.42 kB / gzip **159.17 kB**；CSS 36.87 kB / gzip 8.43 kB |
 | 技术栈 | React 18 + TypeScript 5.6 + Vite 5 + Tailwind 3 + Zustand 5 + Chart.js 4 |
 | 部署 | Cloudflare Pages（`wrangler pages deploy dist`） |
 | 运行时依赖 | 4 个（chart.js / react / react-dom / zustand），**零私有包** |
@@ -44,8 +44,8 @@ cd aetherglow
 
 # 1) 进本检查（不需要网络）
 npm.cmd run typecheck     # 预期：无输出，exit 0
-npm.cmd test              # 预期：11 files / 323 passed
-npm.cmd run build         # 预期：dist/ 生成，JS gzip ≈ 157.9 kB
+npm.cmd test              # 预期：13 files / 348 passed
+npm.cmd run build         # 预期：dist/ 生成，JS gzip ≈ 159.2 kB
 
 # 2) 本地起服务
 npm.cmd run dev           # http://localhost:5173
@@ -62,9 +62,9 @@ npx tsx tools/validate.ts labels.example.csv
 
 ### 数字对不上时的排查顺序
 
-1. `npm.cmd test` 是否 323 全绿？少一个文件说明 `vitest.config` 或文件没被识别。
-2. `git log --oneline | grep 7169761` 是否存在？本项目的**代码状态**指 `7169761`（第七轮修复）；
-   `AUDIT.md` 自身是 doc-only 提交，HEAD 会比它新，这是正常的。
+1. `npm.cmd test` 是否 348 全绿？少一个文件说明 `vitest.config` 或文件没被识别。
+2. 先读 `CHANGELOG-physics.md` 第八轮和 `HANDOFF.md`。`7169761` 是第七轮历史代码状态；
+   当前第八轮修复仍在工作树中，不能再用该哈希描述当前实现。
 3. 跑 `scratch/anchor-baseline.ts`，10 个值必须与 `tests/golden.test.ts` 的
    `EXPECTED` 表**一致到 4 位小数**。不一致说明工作区被改动过。
 
@@ -82,7 +82,7 @@ npx tsx tools/validate.ts labels.example.csv
 | `src/engine/constants.ts` | 162 | 10 个等压面的角色、分级标尺、颜色主题 |
 | `src/engine/astro.ts` | 348 | NOAA 太阳位置、大圆几何、平流滞后 |
 | `src/engine/optics.ts` | 1,408 | **核心物理**。气柱、云微物理、光谱、臭氧 |
-| `src/engine/SunsetPhysicsEngine.ts` | 3,532 | **主引擎**。五步管线 + 评分 |
+| `src/engine/SunsetPhysicsEngine.ts` | ≈3,500 | **主引擎**。五步管线 + 评分 |
 | `src/data/openMeteo.ts` | 1,068 | 请求构造、解析、缓存、跨模型补齐 |
 | `src/data/ensemble.ts` | 615 | 集合预报概率（91.8 单位/次） |
 | `src/data/ozone.ts` | 156 | NASA POWER 臭氧柱量 |
@@ -120,7 +120,7 @@ src/render/sectionRenderer.ts   624 行   Canvas 剖面图（纯绘制，无物�
 src/ui/                       3,008 行   11 个组件 + 9 张卡片
 src/state/store.ts              392 行   Zustand store（含请求竞态守卫）
 tools/validate.ts               525 行   离线回测脚手架
-tests/                        3,616 行   323 项
+tests/                        3,616 行   348 项
 scratch/                        853 行   29 个一次性探针（非测试，可复现证据）
 ```
 
@@ -199,7 +199,7 @@ scratch/                        853 行   29 个一次性探针（非测试，�
 | GAP-2 | 能见度缺测时 AOD 0.5–0.9 的霾不触发 veto（AOD 0.9 → 4.31km > 3000m 阈值） | 阈值需标定 |
 | GAP-3 | 单次散射 + 经验散射权重，非多重散射 | 需二流近似或 DISORT |
 | GAP-4 | 云场无三维结构（6 环轴对称插值） | 需随机场或 DEM 栅格 |
-| GAP-5 | `SunsetPhysicsEngine.ts` 3,532 行单文件 | 需拆成 5 段管线 |
+| GAP-5 | `SunsetPhysicsEngine.ts` ≈3,500 行单文件 | 需拆成 5 段管线 |
 | GAP-6 | 滑块重算 1.6s 在主线程（已加 180ms 防抖，但仍同步） | 需 Web Worker |
 | GAP-7 | 无 CI / 无 ESLint | 需 workflow + config |
 | GAP-8 | Chart.js 部分刻度仍在 canvas 上（已升 11px 但审计脚本覆盖不到） | 可接受 |
@@ -305,7 +305,7 @@ npx vitest run tests/golden.test.ts       # 10 项精确基线
 ```bash
 npm.cmd run typecheck && npm.cmd test && npm.cmd run build
 ```
-三者全过 + 323 项测试 = 包完整。
+三者全过 + 348 项测试 = 包完整。
 
 ---
 
@@ -318,12 +318,13 @@ npm.cmd run typecheck && npm.cmd test && npm.cmd run build
 | 第五轮 | 外部 | 20 | 19（1 驳回） | 集合 `mid×0.3` 使阴天否决永不触发 |
 | 第六轮 | 外部 | 12 | 11（1 改注释） | `skyOpening` 漏本层、朝霞 COT 高估 5° |
 | 第七轮 | 子代理全量 | 24 | 21（2 驳回 1 误报） | **臭氧气团方向反转**、层带全重叠 |
+| 第八轮 | 全量复核 | 9 P1 + 10 P2 + 测试/文档问题 | 已实施确定性修复；算法消融留待独立参考解 | 模型子集缓存、缺测三态、代表云块、光谱同源 |
 
 每一轮的完整推导、实测数字、以及**被驳回的建议及其理由**都在
-`CHANGELOG-physics.md`（1,196 行）。这是本项目最有价值的文档 ——
+`CHANGELOG-physics.md`。这是本项目最有价值的文档 ——
 它记录了「哪些看起来该改的地方，实测证明不能改」。
 
 ---
 
-*本文档描述的是代码状态 `7169761`。文档自身随 commit `24575c9` 加入。
-若代码已前进，请以 `git log` 与实际跑测为准。*
+*本文档描述第八轮修复工作树，审查基线为 `main @ 556c3da`。
+提交后请以最新 `git log`、`HANDOFF.md` 与实际跑测为准。*

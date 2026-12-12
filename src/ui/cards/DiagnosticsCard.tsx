@@ -20,7 +20,7 @@ export function DiagnosticsCard({ p }: { p: SunsetPredictionOutput }) {
     <Panel
       className="col-span-full lg:col-span-6 xl:col-span-4"
       title="光路诊断 · 逐层可追溯"
-      subtitle="质量 × 受光 × 透过 × 可见 = 贡献；透过 = 阳光抵达该层时穿过上层云后剩余的份额（雨水、云量、云光学厚度）"
+      subtitle="质量 × 受光 × 透过 × 可见 = 贡献；透过 = 阳光沿实际光路穿过各相交云层、降水与地形后剩余的照明份额"
       right={<InfoTip text="受光(晨昏线)与透过(云光学厚度+地形)是两个独立判据。云量滚筒鼠标悬停可看光路穿层里程与累计 τ。" />}
       bodyClass="!pt-0"
     >

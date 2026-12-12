@@ -7,8 +7,8 @@
  *
  * 几何呈现的两个关键选择
  * ──────────────────────
- *  1. 地面画成**弧**：y_surface(d) = −d²/(2·R) × GAIN。
- *     用真实 R=6371km 而 GAIN=6.5 只是视觉夸张；物理计算全在引擎里用 R_eff。
+ *  1. 地面采用展平的 MSL 绘图坐标；地球曲率只进入引擎的物理光路，
+ *     不再通过 curvatureGain 对地形做二次视觉位移。
  *  2. 太阳画在**远端**（500km 侧）而不是观测者背后 ——
  *     这样光路自然从远端高、近端低，与 H_ray(d)=H+d·tanα+d²/2R_eff 一致，
  *     视线方向直观（光从太阳射向观测者/云）。
@@ -29,8 +29,6 @@ export interface SectionInput {
   sunAltitudeDeg: number;
   observerHeightM: number;
   focusLevel: LevelKey;
-  /** 视觉曲率放大倍率 */
-  curvatureGain?: number;
   /** 与主评分同源的整场 COT 乘子（来自 prediction.debug.cotFactor） */
   cotFactor?: number;
   /** 太阳方位角 —— 云量平流修正需与主评分一致 */
@@ -66,17 +64,12 @@ export function renderSection(
   input: SectionInput,
 ): HitRegion[] {
   const { bundle, model, timeMs, sunAltitudeDeg, observerHeightM, focusLevel } = input;
-  const gain = input.curvatureGain ?? 6.5;
   const section = buildCrossSection(bundle, model, timeMs, sunAltitudeDeg, observerHeightM, focusLevel, {
     cotFactor: input.cotFactor,
     sightAzimuthDeg: input.sightAzimuthDeg,
   });
 
   const padL = width < 520 ? 42 : 56;
-  // 右轴标签「1000」在 9px JetBrains Mono 下约 22.4px 宽，文字从
-  // `padL + plotW + 3` 起画。padR 只有 20 时起点落在 width−17，
-  // 第 4 个字符直接跑到画布外（线上实测被裁成「100」）。
-  // 34px 留出 14px 余量；窄屏走 labelsInside 分支不受影响。
   const padR = width < 520 ? 12 : width < 720 ? 20 : 34;
   const padT = width < 520 ? 20 : 26;
   const padB = width < 520 ? 30 : 34;
@@ -86,14 +79,6 @@ export function renderSection(
 
   const xOf = (km: number) => padL + (km / MAX_KM) * plotW;
   const yOf = (altM: number) => plotBottom - (altM / 1000 / MAX_ALT_KM) * plotH;
-
-  // 曲率下沉量**仅供标注**（例如在地平线处显示「已下沉 X km」）。
-  //
-  // **不要把它加到地形/等压面/云带/观测者的 y 坐标上**（P2 修复）。
-  // 引擎所有高度量都在展平海拔坐标系里，光路的 d²/2R 项已经表达了
-  // 地球弯曲；再给地形单独加一次曲率会让地面与光路分处两套坐标系，
-  // 撞山交点与计算值对不上。详见第 3 节注释。
-  void gain;
 
   const hits: HitRegion[] = [];
 

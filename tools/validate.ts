@@ -33,6 +33,8 @@ import { resolve } from 'node:path';
 import { predictSunset } from '../src/engine/SunsetPhysicsEngine';
 import { loadForecastBundle, resolveEvent } from '../src/data/openMeteo';
 import { fetchOzoneColumn } from '../src/data/ozone';
+import { fetchEnsembleProbability } from '../src/data/ensemble';
+import { sunPosition } from '../src/engine/astro';
 import { GRADES } from '../src/engine/constants';
 import type { GradeKey } from '../src/engine/constants';
 import type { ModelId, SunMode } from '../src/engine/types';
@@ -79,8 +81,10 @@ export interface Prediction {
   burnProbability: number;
   /** 有序头：条件强度 */
   gradeIfBurn: number;
-  /** 主输出，用于和有序标签比较 */
+  /** 主输出，仅用于全天诊断；条件强度评估使用 gradeIfBurn */
   vividness: number;
+  /** ECMWF 集合频率；无集合数据时不进入集合指标 */
+  ensembleProbability: number | null;
   /** 模型选择的主源 */
   model: ModelId;
 }
@@ -278,20 +282,18 @@ export function dateGroupedCV(
 ): Array<{ fold: number; trainN: number; testN: number; threshold: number; tssTrain: number; tssTest: number }> | null {
   const uniq = [...new Set(dates)].sort();
   if (uniq.length < 3) return null;
-  const kk = Math.min(k, uniq.length);
-  // 按日期排序后**连续**切块（不打乱）：保留时间邻接结构，
-  // 留出折始终是一段"未来的日子"。
-  const foldOf = new Map(uniq.map((d, i) => [d, Math.floor((i * kk) / uniq.length)]));
   const rows: Array<{ fold: number; trainN: number; testN: number; threshold: number; tssTrain: number; tssTest: number }> = [];
-  for (let f = 0; f < kk; f++) {
+  const firstTest = Math.max(1, uniq.length - Math.max(1, k));
+  for (let testIndex = firstTest; testIndex < uniq.length; testIndex++) {
+    const testDate = uniq[testIndex];
     const trP: number[] = [], trO: number[] = [], teP: number[] = [], teO: number[] = [];
     for (let i = 0; i < preds.length; i++) {
-      if (foldOf.get(dates[i]) === f) { teP.push(preds[i]); teO.push(obs[i]); }
-      else { trP.push(preds[i]); trO.push(obs[i]); }
+      if (dates[i] === testDate) { teP.push(preds[i]); teO.push(obs[i]); }
+      else if (dates[i] < testDate) { trP.push(preds[i]); trO.push(obs[i]); }
     }
     if (!teP.length || !trP.length) continue;
     const bt = bestTss(trP, trO);
-    rows.push({ fold: f, trainN: trP.length, testN: teP.length, threshold: bt.threshold, tssTrain: bt.tss, tssTest: tss(teP, teO, bt.threshold) });
+    rows.push({ fold: testIndex, trainN: trP.length, testN: teP.length, threshold: bt.threshold, tssTrain: bt.tss, tssTest: tss(teP, teO, bt.threshold) });
   }
   return rows.length ? rows : null;
 }
@@ -422,11 +424,17 @@ async function main(): Promise<void> {
         // 与线上 UI 同一口径（第四轮 RES-12）
         ozoneColumnDu: ozone?.totalColumnDu,
       });
+      const ensemble = await fetchEnsembleProbability({
+        point: { lat: row.lat, lon: row.lon }, eventMs: resolved.eventMs, mode: row.mode,
+        tzOffsetSeconds: res.tzOffsetSeconds, azimuthDeg: resolved.azimuthDeg,
+        altitudeAt: (timeMs: number) => sunPosition(timeMs, row.lat, row.lon).altitude,
+      });
       preds.push({
         date: row.date,
         burnProbability: p.dual.burnProbability,
         gradeIfBurn: p.dual.gradeIfBurn,
         vividness: p.vividness,
+        ensembleProbability: ensemble?.probability ?? null,
         model,
       });
       obsIdx.push(normalized.index);
@@ -443,7 +451,10 @@ async function main(): Promise<void> {
 
   const obsBurn: number[] = obsIdx.map((i) => (i >= BURN_THRESHOLD_INDEX ? 1 : 0));
   const burnP = preds.map((p) => p.burnProbability);
-  const vivid = preds.map((p) => p.vividness);
+  const conditionalRows = preds.map((p, i) => ({ p, i })).filter(({ i }) => obsBurn[i] === 1);
+  const conditionalGrade = conditionalRows.map(({ p }) => p.gradeIfBurn);
+  const conditionalObsOrdinal = conditionalRows.map(({ i }) => obsOrdinal[i]);
+  const conditionalObsIdx = conditionalRows.map(({ i }) => obsIdx[i]);
   // **必须映射到 0..6 的有序档位（GRADE_INDEX 的值域），而不是 0..9 的
   // GRADES 数组下标**。上一版直接取 `GRADES` 下标（0..9），而真实标签只有
   // 7 档（GRADE_INDEX 把 moderatePlus→3、majorLow→4、premium→5 归并了），
@@ -451,7 +462,7 @@ async function main(): Promise<void> {
   //   predIdx = 7（extreme）→ raw[obs][7] 虽然还在 7×7 外但 JS 数组不报错，
   //   实际是把 7×7 矩阵当成稀疏扩展，导致 colNorm 求和错误、出现 NaN；
   //   且 `adjacentAccuracy` 在 7 档与 10 档之间错位比较，准确率完全失真。
-  const predIdx = vivid.map((v) => {
+  const predIdx = conditionalGrade.map((v) => {
     for (let i = 0; i < GRADES.length; i++) if (v < GRADES[i].max) return GRADE_INDEX[GRADES[i].key];
     return GRADE_INDEX[GRADES[GRADES.length - 1].key];
   });
@@ -472,7 +483,7 @@ async function main(): Promise<void> {
   // 「明天再来一天新数据」时期望拿到的技能。两者差值即阈值过拟合幅度。
   const cv = dateGroupedCV(preds.map((p) => p.date), burnP, obsBurn);
   if (cv) {
-    console.log('\n  交叉验证（按日期分组，阈值仅由训练折选出）:');
+    console.log('\n  Rolling-origin 交叉验证（阈值仅由测试日期之前的训练折选出）:');
     console.log('    fold  trainN  testN  阈值    TSS(训练)  TSS(留出)');
     for (const r of cv) {
       console.log(
@@ -490,21 +501,39 @@ async function main(): Promise<void> {
     console.log(`    ${r.bin.padEnd(9)} n=${String(r.n).padStart(4)}  预测 ${(r.predicted * 100).toFixed(1)}%  实际 ${(r.observed * 100).toFixed(1)}%`);
   }
 
-  console.log('\n— 有序头 grade|burn —');
-  console.log(`  Spearman ρ      : ${spearman(vivid, obsOrdinal).toFixed(4)}`);
-  console.log(`  相邻档准确率(±1) : ${adjacentAccuracy(predIdx, obsIdx, 1).toFixed(4)}`);
-  console.log(`  精确档准确率     : ${adjacentAccuracy(predIdx, obsIdx, 0).toFixed(4)}`);
+  const ensembleRows = preds.map((p, i) => ({ p, i })).filter(({ p }) => p.ensembleProbability != null);
+  console.log('\n— ECMWF 集合概率（与确定性头分开）—');
+  console.log(`  集合覆盖率: ${ensembleRows.length}/${preds.length} (${(ensembleRows.length / preds.length * 100).toFixed(1)}%)`);
+  if (ensembleRows.length) {
+    const ensP = ensembleRows.map(({ p }) => p.ensembleProbability!);
+    const ensObs = ensembleRows.map(({ i }) => obsBurn[i]);
+    console.log(`  Brier       : ${brier(ensP, ensObs).toFixed(4)}`);
+    console.log(`  Brier Skill : ${brierSkill(ensP, ensObs).toFixed(4)}`);
+    console.log(`  AUC         : ${auc(ensP, ensObs).toFixed(4)}`);
+    for (const r of reliabilityTable(ensP, ensObs)) {
+      console.log(`    ${r.bin.padEnd(9)} n=${String(r.n).padStart(4)}  预测 ${(r.predicted * 100).toFixed(1)}%  实际 ${(r.observed * 100).toFixed(1)}%`);
+    }
+  } else {
+    console.log('  无集合样本；不计算指标，也不把缺测当成 0 概率。');
+  }
 
-  const cm = confusionMatrix(predIdx, obsIdx);
-  console.log('\n  混淆矩阵（行=实际，列=预测，按列归一化）:');
-  // 表头必须是 GRADE_INDEX 值域（0..6）的 7 个档名，不是 GRADES 的 10 个 ——
-  // 矩阵本身只有 7×7（moderatePlus→3、majorLow→4、premium→5 已归并），
-  // 用 10 个名字会让列与档错位（审查 P1）。
-  const names = ['无烧', '微烧', '小烧', '中烧', '中到大烧', '特大烧', '世纪大烧'];
-  console.log('         ' + names.map((n) => padStartDisplay(n, 9)).join(''));
-  cm.colNorm.forEach((row, i) => {
-    console.log(padEndDisplay(names[i], 9) + row.map((v) => `${(v * 100).toFixed(0)}%`.padStart(9)).join(''));
-  });
+  console.log(`\n— 有序头 grade|burn（仅实际会烧，n=${conditionalRows.length}）—`);
+  if (conditionalRows.length) {
+    console.log(`  Spearman ρ      : ${spearman(conditionalGrade, conditionalObsOrdinal).toFixed(4)}`);
+    console.log(`  相邻档准确率(±1) : ${adjacentAccuracy(predIdx, conditionalObsIdx, 1).toFixed(4)}`);
+    console.log(`  精确档准确率     : ${adjacentAccuracy(predIdx, conditionalObsIdx, 0).toFixed(4)}`);
+    const cm = confusionMatrix(predIdx, conditionalObsIdx);
+    console.log('\n  混淆矩阵（行=实际，列=预测，按列归一化）:');
+    const names = ['无烧', '微烧', '小烧', '中烧', '中到大烧', '特大烧', '世纪大烧'];
+    console.log('         ' + names.map((n) => padStartDisplay(n, 9)).join(''));
+    cm.colNorm.forEach((row, i) => {
+      const total = cm.raw[i].reduce((a, b) => a + b, 0);
+      const recall = total > 0 ? cm.raw[i][i] / total : NaN;
+      console.log(padEndDisplay(names[i], 9) + row.map((v) => `${(v * 100).toFixed(0)}%`.padStart(9)).join('') + `  n=${total} 召回=${(recall * 100).toFixed(1)}%`);
+    });
+  } else {
+    console.log('  没有实际会烧样本，条件强度指标不适用。');
+  }
 
   if (skipped.length) {
     console.log('\n跳过明细（前 10 条）:');

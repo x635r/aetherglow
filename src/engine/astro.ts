@@ -260,8 +260,8 @@ export function formatClock(utcMs: number, tzOffsetSeconds = 0, withSeconds = fa
  *      advectLag = min(Δt/2, distKm / v)
  *
  *   `distKm / v` 是"一个云块从采样环移过来需要多久"。对**环向序列**
- *   这个平移是真实的（同一云系在移到本地前先经过近环）；对 0km 序列
- *   只能取半格补偿（因为前后两个时刻的风不同）。
+ *   这个平移是近似的（同一云系在移到本地前先经过近环）；0km 环没有
+ *   相对环距，不做半格补偿，避免本地与远环时效单调性反转。
  *
  * **为什么限制在 Δt/2**：整格平移会让 t 时刻直接取到 t−1h 的值，
  * 造成相反方向的偏置（"永远晚一小时"）。取半格是折中：既保留平流
@@ -269,7 +269,7 @@ export function formatClock(utcMs: number, tzOffsetSeconds = 0, withSeconds = fa
  *
  * **诚实标注**：这是一阶近似，不做真正的二维/三维轨迹追踪。
  * 它的价值在于**恢复相位信息**（峰值时刻、云洞过境时刻），
- * 而不是提升数值精度。风向垂直视线时收益最大，平行时接近零。
+ * 而不是提升数值精度。只保留沿视线吹向观测者的风向投影，垂直或离开时不做平移。
  *
  * @param t           目标采样时刻 (ms)
  * @param timesHours  样本时刻数组（等间隔，ms）

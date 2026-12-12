@@ -197,11 +197,14 @@ export const useStore = create<Store>((set, get) => ({
     // 而用户只是想隐藏一条曲线。
     const bundle = get().bundle;
     const nextModels = get().query.models;
+    const eventMs = get().resolved?.eventMs;
     const allLoaded =
-      bundle != null &&
+      bundle != null && eventMs != null &&
       nextModels.every((id) => {
         const ds = bundle.models[id];
-        return !!ds && ds.rings.length > 0;
+        return !!ds && ds.rings.some((ring) =>
+          ring.samples.some((sample) => Math.abs(sample.timeMs - eventMs) <= 90 * 60000),
+        );
       });
     if (allLoaded) {
       // 数据已在内存：只重算展示层，不发网络请求

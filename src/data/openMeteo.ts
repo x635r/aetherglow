@@ -286,13 +286,6 @@ function cacheGetEntry<T>(
   }
 }
 
-function cacheGet<T>(key: string, ttl: number): T | null {
-  const e = cacheGetEntry<T>(key, ttl);
-  // 只返回**新鲜**的条目 —— 保持原有 `cacheGet` 语义不变，
-  // 需要过期数据的调用方走 `cacheGetEntry`。
-  return e && !e.stale ? e.value : null;
-}
-
 function cacheSet<T>(key: string, value: T): void {
   try {
     localStorage.setItem(CACHE_PREFIX + key, JSON.stringify({ t: Date.now(), v: value }));
@@ -724,33 +717,41 @@ export async function loadForecastBundle(opts: LoadOptions): Promise<LoadResult>
   const isPast = Date.parse(`${dateISO}T00:00:00Z`) < Date.now() - 86400000;
   const ttl = isPast ? CACHE_TTL_PAST_MS : CACHE_TTL_LIVE_MS;
 
-  // 新鲜缓存：直接用
-  const fresh = force ? null : cacheGet<CachedBundle>(cacheKey, ttl);
-  if (fresh) {
-    return hydrate(fresh, ringPoints, grid, models, resolved, true);
+  const cachedEntry = force ? null : cacheGetEntry<CachedBundle>(cacheKey, ttl);
+  const cachedModels = new Set<ModelId>(cachedEntry ? modelsInCache(cachedEntry.value) : []);
+  const missingModels = models.filter((m) => !cachedModels.has(m));
+  if (cachedEntry && !cachedEntry.stale && missingModels.length === 0) {
+    return hydrate(cachedEntry.value, ringPoints, grid, models, resolved, true);
   }
 
-  // 过期但仍在保留期内：先记下来，网络失败时兜底
-  const staleEntry = cacheGetEntry<CachedBundle>(cacheKey, ttl);
-
+  // 只补拉缓存中不存在的模型；空气质量与地形与模型无关，可直接复用。
+  const cachedBase = cachedEntry && missingModels.length > 0 ? cachedEntry.value : null;
+  const requestModels = cachedBase ? missingModels : models;
   const signal = opts.signal;
   let fcRaw: OmPointResponse | OmPointResponse[];
-  let aqRaw: OmPointResponse | OmPointResponse[] | null;
-  let elRaw: { elevation: number[] } | null;
+  let aqRaw: OmPointResponse | OmPointResponse[] | null = null;
+  let elRaw: { elevation: number[] } | null = null;
   try {
-    [fcRaw, aqRaw, elRaw] = await Promise.all([
-      fetchJson<OmPointResponse | OmPointResponse[]>(forecastUrl(ringPoints, models, startDate, endDate), 0, signal).catch(
+    const requests: [
+      Promise<OmPointResponse | OmPointResponse[]>,
+      Promise<OmPointResponse | OmPointResponse[] | null>,
+      Promise<{ elevation: number[] } | null>,
+    ] = [
+      fetchJson<OmPointResponse | OmPointResponse[]>(forecastUrl(ringPoints, requestModels, startDate, endDate), 0, signal).catch(
         (e) => {
           if (signal?.aborted) throw e;
-          // 额度耗尽要把原文透传（它的 message 已经写清楚了），
-          // 其他错误加上"气象场请求失败"前缀便于定位
           if (e instanceof QuotaExhaustedError) throw e;
           throw new Error(`气象场请求失败：${(e as Error).message}`);
         },
       ),
-      fetchJson<OmPointResponse | OmPointResponse[]>(airUrl(ringPoints, startDate, endDate), 0, signal).catch(() => null),
-      fetchJson<{ elevation: number[] }>(elevUrl(ringPoints), 0, signal).catch(() => null),
-    ]);
+      cachedBase
+        ? Promise.resolve(null)
+        : fetchJson<OmPointResponse | OmPointResponse[]>(airUrl(ringPoints, startDate, endDate), 0, signal).catch(() => null),
+      cachedBase
+        ? Promise.resolve(null)
+        : fetchJson<{ elevation: number[] }>(elevUrl(ringPoints), 0, signal).catch(() => null),
+    ];
+    [fcRaw, aqRaw, elRaw] = await Promise.all(requests);
   } catch (err) {
     // ── 网络/额度失败时的过期缓存兜底 ──
     //
@@ -758,15 +759,15 @@ export async function loadForecastBundle(opts: LoadOptions): Promise<LoadResult>
     // 宁可给用户一份 40 分钟前的预报并标注数据年龄，也不要给他一片黑屏 ——
     // 尤其当日落只剩 20 分钟的时候。
     if (signal?.aborted) throw err;
-    if (staleEntry) {
-      const ageMin = Math.round(staleEntry.ageMs / 60000);
+    if (cachedEntry && missingModels.length === 0) {
+      const ageMin = Math.round(cachedEntry.ageMs / 60000);
       console.warn(
         `[aetherglow] 网络请求失败，回退到 ${ageMin} 分钟前的缓存数据：`,
         (err as Error).message,
       );
-      return hydrate(staleEntry.value, ringPoints, grid, models, resolved, true, {
+      return hydrate(cachedEntry.value, ringPoints, grid, models, resolved, true, {
         stale: true,
-        staleAgeMs: staleEntry.ageMs,
+        staleAgeMs: cachedEntry.ageMs,
         staleReason: (err as Error).message,
       });
     }
@@ -778,33 +779,24 @@ export async function loadForecastBundle(opts: LoadOptions): Promise<LoadResult>
 
   const fc = asArray(fcRaw);
   const aq = aqRaw ? asArray(aqRaw) : [];
-
-  // 以观测点（第一个点）的时区为准，用于 UI 展示与本地时钟。
-  const tzOffsetSeconds = fc[0]?.utc_offset_seconds ?? estimateOffsetSeconds(point.lon);
-  const tzName = fc[0]?.timezone ?? 'GMT';
-
+  const tzOffsetSeconds = cachedBase?.tzOffsetSeconds ?? fc[0]?.utc_offset_seconds ?? estimateOffsetSeconds(point.lon);
+  const tzName = cachedBase?.tzName ?? fc[0]?.timezone ?? 'GMT';
   const elevations = elRaw?.elevation ?? ringPoints.map(() => 0);
-  const terrain: TerrainSample[] = ringPoints.map((p, i) => ({
+  const terrain: TerrainSample[] = cachedBase?.terrain ?? ringPoints.map((p, i) => ({
     ringKm: RING_KM[i],
     point: p,
     elevationM: Math.max(0, num(elevations[i])),
   }));
-  const localElevationM = terrain[0].elevationM;
-  // 地形是否真实可用：看 API 是否返回了 elevation 数组。
-  // **不能用 `some(e > 0)`** —— 沿海城市地面恰为 0m，会被误判为缺测。
-  const terrainAvailable = elRaw != null && Array.isArray(elRaw.elevation) && elRaw.elevation.length > 0;
+  const localElevationM = cachedBase?.localElevationM ?? terrain[0].elevationM;
+  const terrainAvailable = cachedBase?.terrainAvailable ??
+    (elRaw != null && Array.isArray(elRaw.elevation) && elRaw.elevation.length > 0);
 
   const ringSeries: Record<ModelId, RingSeries[]> = {} as Record<ModelId, RingSeries[]>;
   const ringAerosol: Record<ModelId, RingAerosol[]> = {} as Record<ModelId, RingAerosol[]>;
-
-  // `timezone=auto` 对每个坐标返回**该坐标自己的** utc_offset_seconds。
-  // 450km 的环可能跨时区（如乌鲁木齐 87°E 与 450km 外的 81°E），
-  // 若统一用观测点偏移解析，远环的小时序列会整体错位若干小时 ——
-  // 而远环正是"光路上游云况"的来源。因此逐环用各自的偏移。
   const offsetOf = (resp: OmPointResponse | undefined): number =>
     Number.isFinite(resp?.utc_offset_seconds) ? (resp!.utc_offset_seconds as number) : tzOffsetSeconds;
 
-  for (const m of models) {
+  for (const m of requestModels) {
     ringSeries[m] = ringPoints.map((p, i) => {
       const resp = fc[i];
       return {
@@ -815,40 +807,37 @@ export async function loadForecastBundle(opts: LoadOptions): Promise<LoadResult>
     });
     ringAerosol[m] = ringPoints.map((p, i) => {
       const resp = aq[i];
+      const donor = cachedBase?.rings[i]?.aerosol && Object.values(cachedBase.rings[i].aerosol).find((s) => s.length > 0);
       return {
         ringKm: RING_KM[i],
         point: p,
-        // `||` 会把合法的 0（伦敦/UTC+0）当成 falsy 而回退到调用方的偏移，
-        // 在两个偏移不同时（例如观测点 UTC+1、环跨到 UTC+0）产生整小时错位。
-        samples: resp ? buildAerosol(resp.hourly, offsetOf(resp)) : [],
+        samples: resp ? buildAerosol(resp.hourly, offsetOf(resp)) : donor ?? [],
       };
     });
   }
 
+  const presentModels = [...new Set<ModelId>([...cachedModels, ...requestModels])];
   const payload: CachedBundle = {
-    fetchedAt: Date.now(),
+    fetchedAt: cachedBase?.fetchedAt ?? Date.now(),
     tzOffsetSeconds,
     tzName,
     localElevationM,
     terrain,
     terrainAvailable,
-    // 位势高度是否有真实值：任一时次任一层拿到了 geopotential_height
-    gphAvailable: hasRealGph(fc),
-    gridLat: fc[0]?.latitude ?? point.lat,
-    gridLon: fc[0]?.longitude ?? point.lon,
-    rings: ringPoints.map((p, i) => ({
-      ringKm: RING_KM[i],
-      point: p,
-      series: Object.fromEntries(models.map((m) => [m, ringSeries[m][i].samples])) as Record<
-        ModelId,
-        HourlySample[]
-      >,
-      aerosol: Object.fromEntries(models.map((m) => [m, ringAerosol[m][i].samples])) as Record<
-        ModelId,
-        AerosolSample[]
-      >,
-    })),
-    apiCalls: 3,
+    gphAvailable: hasRealGph(fc) || cachedBase?.gphAvailable === true,
+    gridLat: cachedBase?.gridLat ?? fc[0]?.latitude ?? point.lat,
+    gridLon: cachedBase?.gridLon ?? fc[0]?.longitude ?? point.lon,
+    modelsPresent: presentModels,
+    rings: ringPoints.map((p, i) => {
+      const series = { ...cachedBase?.rings[i]?.series } as Record<ModelId, HourlySample[]>;
+      const aerosol = { ...cachedBase?.rings[i]?.aerosol } as Record<ModelId, AerosolSample[]>;
+      for (const m of requestModels) {
+        series[m] = ringSeries[m][i].samples;
+        aerosol[m] = ringAerosol[m][i].samples;
+      }
+      return { ringKm: RING_KM[i], point: p, series, aerosol };
+    }),
+    apiCalls: cachedBase ? cachedBase.apiCalls + 1 : 3,
   };
 
   cacheSet(cacheKey, payload);
@@ -870,14 +859,18 @@ interface CachedBundle {
   tzName: string;
   localElevationM: number;
   terrain: TerrainSample[];
-  /** 地形数据是否真实可用（0m 沿海城市也算可用） */
   terrainAvailable?: boolean;
-  /** 位势高度是否为真实模式值 */
   gphAvailable?: boolean;
   gridLat: number;
   gridLon: number;
   rings: CachedRing[];
   apiCalls: number;
+  modelsPresent?: ModelId[];
+}
+
+function modelsInCache(payload: CachedBundle): ModelId[] {
+  if (payload.modelsPresent) return payload.modelsPresent;
+  return MODEL_ALL.filter((m) => payload.rings.some((r) => (r.series[m]?.length ?? 0) > 0));
 }
 
 /**
@@ -1056,9 +1049,10 @@ function hydrate(
 /** 清理所有 AetherGlow 缓存 */
 export function clearCache(): number {
   let n = 0;
-  for (const k of Object.keys(localStorage)) {
-    if (k.startsWith(CACHE_PREFIX)) {
-      localStorage.removeItem(k);
+  for (let i = localStorage.length - 1; i >= 0; i--) {
+    const key = localStorage.key(i);
+    if (key?.startsWith('aetherglow:')) {
+      localStorage.removeItem(key);
       n++;
     }
   }

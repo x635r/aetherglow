@@ -63,10 +63,12 @@ function sample(t: number, cover: Partial<Record<LevelKey, number>>, o: { precip
     cloud[k] = (cover[k] ?? 0) * 100;
     levelHeightM[k] = STD_H[k];
   }
-  // 默认仍给 0（保持既有 86 条测试的基线不变）；
-  // 需要真实格点汇总的场景显式传 `layerSummary`，否则会触发
-  // `crossCheckLayerCloud` 的"等压面与汇总值矛盾"惩罚。
-  const ls = o.layerSummary;
+  // 未显式给汇总时，从同一构型的对应等压面派生，避免制造无意的不一致输入。
+  const ls = o.layerSummary ?? {
+    low: Math.max(cover['1000'] ?? 0, cover['925'] ?? 0, cover['850'] ?? 0),
+    mid: Math.max(cover['700'] ?? 0, cover['600'] ?? 0, cover['500'] ?? 0),
+    high: Math.max(cover['400'] ?? 0, cover['300'] ?? 0, cover['250'] ?? 0, cover['200'] ?? 0),
+  };
   return {
     timeMs: t, cloud, levelHeightM, levelTempC: {},
     cloudLow: (ls?.low ?? 0) * 100,
@@ -906,9 +908,9 @@ describe('P2 格点噪声交叉校验', () => {
     expect(crossCheckLayerCloud(0.3, 0.8)).toBe(1);
   });
 
-  it('汇总值过小（<8%）时不校验', () => {
-    // 汇总接近 0 可能是 summary 的定义问题，不是噪声
-    expect(crossCheckLayerCloud(0.9, 0.05)).toBe(1);
+  it('汇总值为有效零或接近零时仍校验强不一致', () => {
+    expect(crossCheckLayerCloud(0.9, 0.05)).toBe(0.35);
+    expect(crossCheckLayerCloud(0.9, 0)).toBe(0.35);
   });
 
   it('降权系数有下界，不会归零', () => {

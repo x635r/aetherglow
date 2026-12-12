@@ -50,10 +50,9 @@ import {
   cloudPhaseTauFactor,
   colorChroma,
   compositeCloudColor,
-  viewPathRgb,
   combinedCloudCover,
   curvatureDropM,
-  directSunRgb,
+  sampleSpectrum,
   earthShadowHeightM,
   groundHitDistanceKm,
   isVisibleFromObserver,
@@ -64,6 +63,7 @@ import {
   inferCloudOpticalDepthFromRadiation,
   COT_MIN_SUN_ALT_DEG,
 } from './optics';
+import type { RadiativeGeometry, SpectrumSample } from './optics';
 import { angstromFromAod, evaluateSpectral, visibilityFromAod } from './spectral';
 import type {
   AerosolSample,
@@ -135,6 +135,19 @@ const LEVEL_THICKNESS_M: Record<LevelKey, number> = {
   '250': 1000,
   '200': 1100,
 };
+
+/** 生产层带：相邻等压面取中线分界，保证同一高度只属于一层。 */
+export function cloudLevelBands(heightM: Record<LevelKey, number>): Array<{ key: LevelKey; lo: number; hi: number }> {
+  return LEVEL_KEYS.map((key, idx) => {
+    const levelH = heightM[key];
+    const halfM = LEVEL_THICKNESS_M[key];
+    const below = idx > 0 ? heightM[LEVEL_KEYS[idx - 1]] : -Infinity;
+    const above = idx < LEVEL_KEYS.length - 1 ? heightM[LEVEL_KEYS[idx + 1]] : Infinity;
+    const floor = Number.isFinite(below) ? (levelH + below) / 2 : Math.max(levelH - halfM, 0);
+    const ceil = Number.isFinite(above) ? (levelH + above) / 2 : levelH + halfM;
+    return { key, lo: Math.max(floor, 0), hi: Math.min(ceil, levelH + halfM) };
+  });
+}
 
 /**
  * 单体透明度容忍度：τ_full 超过此值，该层就趋近"不透光灰幕"。
@@ -234,8 +247,7 @@ export function cloudScreenQuality(
 export function crossCheckLayerCloud(levelCover: number, layerSummary: number): number {
   const c = clamp(levelCover, 0, 1);
   const s = clamp(layerSummary, 0, 1);
-  // 汇总值本身很小（<8%）时不做校验：那可能是 summary 的定义问题而非噪声
-  if (s < 0.08) return 1;
+  // 调用方只在汇总字段有效时调用；有效 0% 也必须校验 90% 的单层值。
   const excess = c - s;
   // 允许 25% 的不一致（等压面可以局部更高）
   if (excess <= 0.25) return 1;
@@ -406,6 +418,8 @@ export interface VerticalProfile {
     precipitation: number;
     humidity: number;
     visibilityM: number;
+    /** 跨模型借用的标量来源；null 表示没有有效来源 */
+    scalarSources: Partial<Record<'boundaryLayerM' | 'freezingLevelM' | 'visibilityM', ModelId | null>>;
     cloudTotal: number;
     cloudLow: number;
     cloudMid: number;
@@ -431,6 +445,8 @@ export interface VerticalProfile {
   cloudTopM: number | null;
   goldenIndex: number;
   highIndex: number;
+  /** 三态云场：部分/全部缺测时为 unknown，不能冒充确定晴空 */
+  cloudState: 'clear' | 'cloudy' | 'unknown';
   clearSky: boolean;
 }
 
@@ -477,45 +493,30 @@ export function interpolateHourly(
     }
     return { times, values: vals };
   };
+  const isLocallyValid = (times: number[], targetMs: number): boolean =>
+    times.some((t) => Math.abs(t - targetMs) <= 90 * 60000);
   const pickScalar = (field: HourlyScalarField, fn: (s: HourlySample) => number, fallback = 0): number => {
-    const series = validSamples(
-      samples.map(fn),
-      samples.map((s) => s.scalarValid?.[field] ?? true),
-    );
-    // **有效性必须是「插值点附近有真实观测」**，而不是「序列里存在过」
-    // （第七轮 P2-13）。
-    //
-    // 上一版是 `scalarValid[field] = series.values.length > 0`：72h 序列里
-    // 只要有 1 个非空样本就判 true，而插值结果可能就是那一个常数被外推到整段。
-    // `completeness` 于是把「只有 1/72 有效」的字段算成完整，
-    // `backfillModelScalars` 的 `ownValid` 也会被误导。
-    //
-    // 现在要求：距插值点最近的样本本身有效，且 |Δt| ≤ 90min。
-    if (series.times.length > 0) {
-      let bestDt = Infinity;
-      for (const t of series.times) bestDt = Math.min(bestDt, Math.abs(t - timeMs));
-      scalarValid[field] = bestDt <= 90 * 60000;
-    } else {
-      scalarValid[field] = false;
-    }
-    return series.values.length ? samplePiecewise(series.times, series.values, timeMs) : fallback;
+    const series = validSamples(samples.map(fn), samples.map((s) => s.scalarValid?.[field] ?? true));
+    scalarValid[field] = isLocallyValid(series.times, timeMs);
+    return scalarValid[field] ? samplePiecewise(series.times, series.values, timeMs) : fallback;
   };
   const midWindSpeed = pickScalar('windSpeed500', (s) => s.windSpeed500 ?? 0);
   const windSeries = validSamples(
     samples.map((s) => s.windDir500 ?? Number.NaN),
     samples.map((s) => s.scalarValid?.windDir500 ?? true),
   );
-  const midWindDir = windSeries.values.length
+  scalarValid.windDir500 = isLocallyValid(windSeries.times, timeMs);
+  const midWindDir = scalarValid.windDir500
     ? ((Math.atan2(
         samplePiecewise(windSeries.times, windSeries.values.map((v) => Math.sin((v * Math.PI) / 180)), timeMs),
         samplePiecewise(windSeries.times, windSeries.values.map((v) => Math.cos((v * Math.PI) / 180)), timeMs),
       ) * 180) / Math.PI + 360) % 360
     : Number.NaN;
-  scalarValid.windDir500 = windSeries.values.length > 0;
   const lagMs =
     sightAzimuthDeg != null && midWindSpeed > 0 && Number.isFinite(midWindDir)
       ? advectionLagMs(midWindDir, midWindSpeed, sightAzimuthDeg, ringKm)
       : 0;
+  const cloudTargetMs = timeMs - lagMs;
 
   const cloud = {} as Record<LevelKey, number>;
   const cloudValid: NonNullable<HourlySample['cloudValid']> = {};
@@ -524,12 +525,9 @@ export function interpolateHourly(
   const levelTempC: Partial<Record<LevelKey, number>> = {};
   const levelHumidity: Partial<Record<LevelKey, number>> = {};
   for (const k of LEVEL_KEYS) {
-    const cloudSeries = validSamples(
-      samples.map((s) => s.cloud[k]),
-      samples.map((s) => s.cloudValid?.[k] ?? true),
-    );
-    cloudValid[k] = cloudSeries.values.length > 0;
-    cloud[k] = cloudSeries.values.length
+    const cloudSeries = validSamples(samples.map((s) => s.cloud[k]), samples.map((s) => s.cloudValid?.[k] ?? true));
+    cloudValid[k] = isLocallyValid(cloudSeries.times, cloudTargetMs);
+    cloud[k] = cloudValid[k]
       ? lagMs !== 0
         ? sampleAdvected(timeMs, cloudSeries.times, cloudSeries.values, lagMs)
         : samplePiecewise(cloudSeries.times, cloudSeries.values, timeMs)
@@ -538,20 +536,18 @@ export function interpolateHourly(
       samples.map((s) => s.levelHeightM[k]),
       samples.map((s) => s.levelHeightValid?.[k] ?? true),
     );
-    levelHeightValid[k] = heightSeries.values.length > 0;
-    levelHeightM[k] = heightSeries.values.length
+    levelHeightValid[k] = isLocallyValid(heightSeries.times, timeMs);
+    levelHeightM[k] = levelHeightValid[k]
       ? samplePiecewise(heightSeries.times, heightSeries.values, timeMs)
       : LEVEL_BY_KEY[k].nominalM;
-    const tempSeries = validSamples(
-      samples.map((s) => s.levelTempC[k] ?? Number.NaN),
-      samples.map(() => true),
-    );
-    if (tempSeries.values.length) levelTempC[k] = samplePiecewise(tempSeries.times, tempSeries.values, timeMs);
-    const rhSeries = validSamples(
-      samples.map((s) => s.levelHumidity?.[k] ?? Number.NaN),
-      samples.map(() => true),
-    );
-    if (rhSeries.values.length) levelHumidity[k] = samplePiecewise(rhSeries.times, rhSeries.values, timeMs);
+    const tempSeries = validSamples(samples.map((s) => s.levelTempC[k] ?? Number.NaN), samples.map(() => true));
+    if (isLocallyValid(tempSeries.times, timeMs)) {
+      levelTempC[k] = samplePiecewise(tempSeries.times, tempSeries.values, timeMs);
+    }
+    const rhSeries = validSamples(samples.map((s) => s.levelHumidity?.[k] ?? Number.NaN), samples.map(() => true));
+    if (isLocallyValid(rhSeries.times, timeMs)) {
+      levelHumidity[k] = samplePiecewise(rhSeries.times, rhSeries.values, timeMs);
+    }
   }
   return {
     timeMs,
@@ -644,18 +640,20 @@ export function parseVerticalCloudProfile(
 
   const near = rings.filter((r) => r.ringKm <= 30);
   const weights: number[] = near.map((r) => (r.ringKm === 0 ? 0.66 : 0.34));
-  const wSum = weights.reduce((a, b) => a + b, 0) || 1;
 
   const cover = {} as Record<LevelKey, number>;
   const heightM = {} as Record<LevelKey, number>;
-  /** 近场是否至少有一层的云量是真实观测（全缺测 ≠ 晴空） */
-  let anyCloudValid = false;
+  const validCloudLevels = new Set<LevelKey>();
   for (const k of LEVEL_KEYS) {
-    const cloudWeights = near.map((r, i) => ((r.sample.cloudValid?.[k] ?? true) ? weights[i] : 0));
+    const cloudWeights = near.map((r, i) => {
+      const terrain = Math.max(bundle.terrain.find((t) => t.ringKm === r.ringKm)?.elevationM ?? bundle.localElevationM ?? 0, 0);
+      const aboveGround = r.heightM[k] >= terrain + 20;
+      return aboveGround && (r.sample.cloudValid?.[k] ?? true) ? weights[i] : 0;
+    });
     const heightWeights = near.map((r, i) => ((r.sample.levelHeightValid?.[k] ?? true) ? weights[i] : 0));
     const cloudWeightSum = cloudWeights.reduce((a, b) => a + b, 0);
     const heightWeightSum = heightWeights.reduce((a, b) => a + b, 0);
-    if (cloudWeightSum > 0) anyCloudValid = true;
+    if (cloudWeightSum > 0) validCloudLevels.add(k);
     cover[k] = cloudWeightSum
       ? near.reduce((acc, r, i) => acc + r.cover[k] * cloudWeights[i], 0) / cloudWeightSum
       : 0;
@@ -664,54 +662,53 @@ export function parseVerticalCloudProfile(
       : LEVEL_BY_KEY[k].nominalM;
   }
 
-  const wpick = (fn: (s: HourlySample) => number): number =>
-    near.reduce((acc, r, i) => acc + fn(r.sample) * weights[i], 0) / wSum;
+  const weightedScalar = (field: HourlyScalarField): { value: number; valid: boolean } => {
+    let sum = 0;
+    let weight = 0;
+    for (let i = 0; i < near.length; i++) {
+      if (near[i].sample.scalarValid?.[field] === false) continue;
+      const value = near[i].sample[field] ?? 0;
+      if (!Number.isFinite(value)) continue;
+      sum += value * weights[i];
+      weight += weights[i];
+    }
+    return { value: weight > 0 ? sum / weight : 0, valid: weight > 0 };
+  };
+  const wpick = (field: HourlyScalarField, fallback = 0): number => {
+    const picked = weightedScalar(field);
+    return picked.valid ? picked.value : fallback;
+  };
 
-  /**
-   * 跨模型补齐标量字段。
-   *
-   * **实测发现**（逐模型探测非空率）：
-   *  · `boundary_layer_height` 只有 GFS 提供，ECMWF/ICON 全 null
-   *  · `freezing_level_height` ECMWF 不提供
-   *  · `visibility` **只有 GFS / DMI 提供，ECMWF 与 ICON 全 null**
-   *
-   * 如果只用主源，这些物理量在主源为 ECMWF（默认）时会永久缺失，接了等于没接。
-   * 它们都是**大尺度标量**（不像云量那样有强局地性），跨模型借用可接受。
-   *
-   * `visibility` 尤其关键：它缺失时 `completeness` 里的 `visOk` 永远为 0，
-   * 置信度上限被死锁在 88% —— 这是用户能直接看到的「数据完整度上不去」。
-   */
+  const scalarSources: Partial<Record<'boundaryLayerM' | 'freezingLevelM' | 'visibilityM', ModelId | null>> = {};
   const borrowScalar = (
     field: 'boundaryLayerM' | 'freezingLevelM' | 'visibilityM',
   ): number => {
-    const own = wpick((s) => s[field] ?? 0);
-    if (own > 0) return own;
-    // 已由 `backfillModelScalars` 补齐过就不必再扫别的模型（第四轮 RES-08）。
-    //
-    // 上一版无论补没补都无条件遍历所有模型的所有近环、并各自跑一遍
-    // `interpolateHourly` —— 每次 `parseVerticalCloudProfile` 都会重复，
-    // 一次预测下来是上百次冗余插值。补齐后本模型的样本里已经有值，
-    // `wpick` 返回 > 0 就会走上面的早退分支。
-    //
-    // 这里保留跨模型兜底（补齐未覆盖的情形：捐赠方也缺，或补齐被跳过），
-    // 但**跳过标量无效的样本** —— 上一版直接读 `smp[field]`，
-    // 会把 `interpolateHourly` 在缺测时返回的兜底 0 当成真实值再往下传。
+    const own = weightedScalar(field);
+    if (own.valid) {
+      scalarSources[field] = model;
+      return own.value;
+    }
     for (const m of Object.keys(bundle.models) as ModelId[]) {
       if (m === model) continue;
       const ds2 = bundle.models[m];
       if (!ds2?.rings.length) continue;
       const near2 = ds2.rings.filter((r) => r.ringKm <= 30);
       const list2 = near2.length ? near2 : ds2.rings;
-      const w2 = list2.map((r) => (r.ringKm === 0 ? 0.66 : 0.34));
-      const sum2 = w2.reduce((a, b) => a + b, 0) || 1;
-      const v = list2.reduce((acc, r, i) => {
+      let sum = 0;
+      let weight = 0;
+      for (const r of list2) {
         const smp = interpolateHourly(r.samples, timeMs);
-        // 标量缺测时不要把它当 0 参与加权
-        if (smp.scalarValid && smp.scalarValid[field] === false) return acc;
-        return acc + (smp[field] ?? 0) * w2[i];
-      }, 0) / sum2;
-      if (v > 0) return v;
+        if (smp.scalarValid?.[field] === false) continue;
+        const w = r.ringKm === 0 ? 0.66 : 0.34;
+        sum += (smp[field] ?? 0) * w;
+        weight += w;
+      }
+      if (weight > 0) {
+        scalarSources[field] = m;
+        return sum / weight;
+      }
     }
+    scalarSources[field] = null;
     return 0;
   };
 
@@ -738,9 +735,15 @@ export function parseVerticalCloudProfile(
     1,
   );
 
-  // ── 云光学厚度反演（COT）──
-  //
-  // 用**近场环**的 SW/TOA 之比反演整层有效 τ，再与静态 LWP 表算出的
+  const localGroundM = Math.max(bundle.terrain[0]?.elevationM ?? bundle.localElevationM ?? 0, 0);
+  const relevantLevels = LEVEL_KEYS.filter((k) => heightM[k] >= localGroundM + 20);
+  const hasCloud = relevantLevels.some((k) => validCloudLevels.has(k) && cover[k] >= 0.05);
+  const allRelevantLevelsValid = relevantLevels.length > 0 && relevantLevels.every((k) => validCloudLevels.has(k));
+  const cloudState: 'clear' | 'cloudy' | 'unknown' = hasCloud
+    ? 'cloudy'
+    : allRelevantLevelsValid
+      ? 'clear'
+      : 'unknown';
 
   return {
     timeMs,
@@ -750,38 +753,29 @@ export function parseVerticalCloudProfile(
       heightM,
       // 本地地表高程：用于「抬升到云上」与「本来就在高原」的区分
       groundMslM: Math.max(bundle.terrain[0]?.elevationM ?? bundle.localElevationM ?? 0, 0),
-      precipitation: wpick((s) => s.precipitation),
-      humidity: wpick((s) => s.humidity),
+      precipitation: wpick('precipitation'),
+      humidity: wpick('humidity', 55),
       visibilityM: borrowScalar('visibilityM'),
-      cloudTotal: wpick((s) => s.cloudTotal),
-      cloudLow: wpick((s) => s.cloudLow),
-      cloudMid: wpick((s) => s.cloudMid),
-      cloudHigh: wpick((s) => s.cloudHigh),
+      scalarSources,
+      cloudTotal: wpick('cloudTotal'),
+      cloudLow: wpick('cloudLow'),
+      cloudMid: wpick('cloudMid'),
+      cloudHigh: wpick('cloudHigh'),
       boundaryLayerM: borrowScalar('boundaryLayerM'),
       freezingLevelM: borrowScalar('freezingLevelM'),
-      directRadiation: wpick((s) => s.directRadiation ?? 0),
-      diffuseRadiation: wpick((s) => s.diffuseRadiation ?? 0),
-      shortwaveRadiation: wpick((s) => s.shortwaveRadiation ?? 0),
-      terrestrialRadiation: wpick((s) => s.terrestrialRadiation ?? 0),
-      cape: wpick((s) => s.cape ?? 0),
-      totalColumnWaterVapour: wpick((s) => s.totalColumnWaterVapour ?? 0),
+      directRadiation: wpick('directRadiation'),
+      diffuseRadiation: wpick('diffuseRadiation'),
+      shortwaveRadiation: wpick('shortwaveRadiation'),
+      terrestrialRadiation: wpick('terrestrialRadiation'),
+      cape: wpick('cape'),
+      totalColumnWaterVapour: wpick('totalColumnWaterVapour'),
     },
     cloudBaseM: withCloud.length ? withCloud[0].heightM : null,
     cloudTopM: withCloud.length ? withCloud[withCloud.length - 1].heightM : null,
     goldenIndex,
     highIndex,
-    // 全部云量缺测时必须保持"未知"，不得解释为晴空 ——
-    // 否则"模型一致认为晴空"可能只是"模型一致没数据"（审查 P0-3）。
-    //
-    // **地下层被清零时也不得判成晴空**（第七轮 P2-03）：高原站点的
-    // 925/850hPa 全在地下，清零后 `max(cover)` 自然是 0，但那不是"无云"，
-    // 而是"这些层不可观测"。实测昆明 1890m、925 与 850 报 100% 云
-    // （站点实际在云内）时被判成 clearSky=true，tactical 建议
-    // 「全天几乎无云，只有天边余晖渐变…」。
-    clearSky:
-      anyCloudValid &&
-      !rings[0]?.anyUnderground &&
-      Math.max(...LEVEL_KEYS.map((k) => cover[k])) < 0.05,
+    cloudState,
+    clearSky: cloudState === 'clear',
   };
 }
 
@@ -797,8 +791,9 @@ export interface RayStation {
   terrainM: number;
   /** 该环可见地表（含曲率）的海拔 m */
   surfaceM: number;
-  /** 光线是否被地形切断 */
+  /** 兼容旧 UI：仅 terrain-blocked 时为 true */
   terrainBlocked: boolean;
+  status: 'ok' | 'ground-shadow' | 'terrain-blocked' | 'out-of-range';
   /** 该环在光线高度处的云量 0~1 */
   cloudAtRay: number;
   /** 该环降水 mm/h */
@@ -838,25 +833,14 @@ export interface RayMarchResult {
 }
 
 export interface RayMarchOptions {
-  /** 强制统一的云消光系数 (per km)，缺省按各层云水路径自算 */
-  extinctionKappa?: number;
   /** 降水惩罚起始阈值 mm/h */
   precipThreshold?: number;
   /** 最大步进距离 */
   maxRangeKm?: number;
   /** 是否统计目标层自身厚度带内的消光（默认 true） */
   includeSelfExtinction?: boolean;
-  /**
-   * 由辐射反演得到的整层云光学厚度乘子（见 `cotCalibrationFactor`）。
-   *
-   * 1.0 = 不修正（退回纯气候态 LWP 表）。
-   * 由 `evaluateSnapshot` 从该帧的 `SW / TOA` 反算后传入，
-   * 使「薄纱卷云」与「厚重层云」在覆盖率相同时得到不同的消光 ——
-   * 这是此前最大的物理缺口（只有云量、没有云厚）。
-   */
+  /** 由辐射反演得到的整层云光学厚度乘子；1 = 不修正 */
   cotFactor?: number;
-  /** 目标云块相对观测者的环距离；光路坐标会改为从该环出发 */
-  originRingKm?: number;
   /**
    * 汇总字段 `transmittance` / `directTransmittance` 取哪一层作为参考。
    *
@@ -988,21 +972,8 @@ export function rayMarchingTransmittance(
   // 修法：用**相邻层位势高度的中线**划分，保证每个高度只属于一层。
   // 带宽仍然由 `LEVEL_THICKNESS_M` 控制（保留云属语义），但上界不得超过
   // 与上层的边界、下界不得低于与下层的边界。
-  const bandOf = (idx: number): { lo: number; hi: number } => {
-    const k = LEVEL_KEYS[idx];
-    const levelH = levelHeightOf(k);
-    const halfM = LEVEL_THICKNESS_M[k];
-    // LEVEL_KEYS 是自下而上（1000 → 200），所以 idx−1 是**下方**的层、idx+1 是上方
-    const below = idx > 0 ? levelHeightOf(LEVEL_KEYS[idx - 1]) : -Infinity;
-    const above = idx < LEVEL_KEYS.length - 1 ? levelHeightOf(LEVEL_KEYS[idx + 1]) : Infinity;
-    // 中线边界：与相邻层各让一半
-    const floor = Number.isFinite(below) ? (levelH + below) / 2 : Math.max(levelH - halfM, 0);
-    const ceil = Number.isFinite(above) ? (levelH + above) / 2 : levelH + halfM;
-    return {
-      lo: Math.max(floor, 0),
-      hi: Math.min(ceil, levelH + halfM),
-    };
-  };
+  const bands = cloudLevelBands(Object.fromEntries(LEVEL_KEYS.map((k) => [k, levelHeightOf(k)])) as Record<LevelKey, number>);
+  const bandOf = (idx: number): { lo: number; hi: number } => bands[idx];
 
   for (let idx = 0; idx < LEVEL_KEYS.length; idx++) {
     const k = LEVEL_KEYS[idx];
@@ -1093,23 +1064,7 @@ export function rayMarchingTransmittance(
   // 现在用固定步长（10km）的梯形积分，步长与环距解耦：
   //   τ_precip = ∫ a(p(d)) dd / 步长归一化
   // 这样无论 maxReach 是多少，单位路径的惩罚是一致的。
-  let precipTau = 0;
-  {
-    const stepKm = 10;
-    const reachKm = Math.max(maxReach, 0);
-    if (reachKm > 0) {
-      let prev = precipAtDistance(rings, 0);
-      for (let d = stepKm; d <= reachKm; d += stepKm) {
-        const cur = precipAtDistance(rings, d);
-        // 梯形：两端均值 × 步长，再除以 10km 归一化到「每 10km 一份」
-        const avg = (prev + cur) / 2;
-        if (avg > precipTh) {
-          precipTau += ((1.1 + Math.min(avg, 8) * 0.75) * 0.12 * stepKm) / 10;
-        }
-        prev = cur;
-      }
-    }
-  }
+  const precipTau = precipitationOpticalDepth(rings, 0, Math.max(maxReach, 0), precipTh);
 
   // 整条光路的累计光学厚度（各层之和 + 降水）
   //
@@ -1298,17 +1253,25 @@ export function rayMarchingTransmittance(
     for (const k of LEVEL_KEYS) perLevelTransmittance[k] = 0;
   }
 
-  // ── 4. 采样站：给绘图用 ──
+  // ── 4. 采样站：按实际 [0,d] 区间累计，与主积分共用层带和非线性云 τ ──
   const stations: RayStation[] = [];
   for (const ring of rings) {
     const d = ring.ringKm;
-    if (d > maxReach + 1e-6) {
+    const terrainStopped = blockedAtKm !== null && d >= blockedAtKm - 1e-6;
+    const groundStopped = Number.isFinite(groundHit) && d >= groundHit - 1e-6;
+    if (d > maxReach + 1e-6 || terrainStopped || groundStopped) {
+      const status = terrainStopped || (blockedAtKm !== null && d > blockedAtKm)
+        ? 'terrain-blocked'
+        : groundStopped || d > groundHit
+          ? 'ground-shadow'
+          : 'out-of-range';
       stations.push({
         ringKm: d,
         rayHeightM: rayAt(d),
         terrainM: terrainAt(d),
         surfaceM: terrainAt(d) - curvatureDropM(d),
-        terrainBlocked: true,
+        terrainBlocked: status === 'terrain-blocked',
+        status,
         cloudAtRay: 0,
         precipitation: ring.sample?.precipitation ?? 0,
         cumulativeTau: Number.POSITIVE_INFINITY,
@@ -1316,46 +1279,41 @@ export function rayMarchingTransmittance(
       });
       continue;
     }
-    // 该环处光路所穿层的有效云量
-    let cloudHere = 0;
-    for (const k of LEVEL_KEYS) {
-      const halfM = LEVEL_THICKNESS_M[k];
-      const h = ring.heightM[k];
-      if (rayAt(d) >= h - halfM && rayAt(d) <= h + halfM) {
-        cloudHere = Math.max(cloudHere, ring.cover[k]);
-      }
-    }
 
-    // **同源修法**（第七轮 P1-02）：
-    //
-    // 上一版这里用 `ring.cover[k]`（该环点云量）+ 自己的 `selfScale` 重算一遍 τ，
-    // 而主评分用 `perLevelCover[k]`（沿光路距离加权）+ `perLevelTau[k]`。
-    // 两者在云量有水平梯度时不同；更糟的是 0km 环的 `pathLengthInBand(dMax=0)`
-    // 恒返回空 → `tToHere` 恒等于 **1.000**，与云量完全无关。
-    // 线上后果：同一屏 `DiagnosticsCard` 的「光路环衰减」显示 0.75，
-    // 剖面图 tooltip 的站点 T 显示 1.00 —— 同一 0km 环两个数。
-    //
-    // 现在直接复用主评分的 `perLevelTau`，按该层在 [0, d] 内的路径占比缩放。
-    // 语义明确化：
-    //   · station.transmittance = 「从观测者到该环、沿途云幕累积后剩余的份额」
-    //     —— 0km 时即本地头顶云幕的透过率（= refLevel 的 perLevelTransmittance
-    //     在无上游云时退化为 1，这是正确的：观测者脚下没有"沿途"）
-    //   · RingReport.transmittance = 「若该环有云，它自己被点亮多少」
-    //     —— 各环独立光路，见 evaluateLayer
-    // 两者本来就不是同一个量；修的是**同一个量不再有两种算法**。
-    let tauToHere = 0;
-    let tToHere = Math.exp(-precipTau);
+    let cloudHere = 0;
     for (let idx = 0; idx < LEVEL_KEYS.length; idx++) {
       const k = LEVEL_KEYS[idx];
-      if (perLevelPathKm[k] <= 0) continue;
-      if (perLevelCover[k] <= 0.02) continue;
-      // **必须用与主评分同一套 `bandOf` 边界**，否则长度算不到、frac 恒为 1。
+      const band = bandOf(idx);
+      if (rayAt(d) >= band.lo && rayAt(d) <= band.hi) cloudHere = Math.max(cloudHere, ring.cover[k]);
+    }
+
+    const precipToHere = precipitationOpticalDepth(rings, 0, d, precipTh);
+    let tauToHere = precipToHere;
+    let tToHere = Math.exp(-precipToHere);
+    for (let idx = 0; idx < LEVEL_KEYS.length; idx++) {
+      const k = LEVEL_KEYS[idx];
       const band = bandOf(idx);
       if (band.hi <= band.lo) continue;
-      const { lengthKm } = pathLengthInBand(targetHeightM, sunAltitudeDeg, band.lo, band.hi, d);
-      const frac = perLevelPathKm[k] > 0 ? clamp(lengthKm / perLevelPathKm[k], 0, 1) : 0;
-      if (frac <= 0) continue;
-      const tauBlock = perLevelTau[k] * frac;
+      const { lengthKm, intervals } = pathLengthInBand(targetHeightM, sunAltitudeDeg, band.lo, band.hi, d);
+      if (lengthKm <= 0 || !intervals.length) continue;
+      let coverAcc = 0;
+      let horizKm = 0;
+      for (const iv of intervals) {
+        const width = iv.toKm - iv.fromKm;
+        coverAcc += coverAtObserverDistance(rings, k, (iv.fromKm + iv.toKm) / 2) * width;
+        horizKm += width;
+      }
+      const coverEff = clamp(coverAcc / Math.max(horizKm, 1e-6), 0, 1);
+      if (coverEff <= 0.02) continue;
+      const isSelfBand = band.lo <= targetHeightM && targetHeightM <= band.hi;
+      if (isSelfBand && !includeSelf) continue;
+      const thicknessKm = (band.hi - band.lo) / 1000;
+      const phaseFactor = cloudPhaseTauFactor(rings[0]?.tempC?.[k], rings[0]?.rh?.[k]);
+      const betaBlock = cloudBetaPerKm(k, thicknessKm) * phaseFactor * cotFactor;
+      const pathKm = isSelfBand
+        ? Math.min(thicknessKm * 2, Math.max(lengthKm, thicknessKm))
+        : lengthKm;
+      const tauBlock = cloudLayerTau(coverEff, pathKm, betaBlock, CLOUD_ELEMENT_BY_ROLE_KM[ROLE_OF(k)]);
       tauToHere += tauBlock;
       tToHere *= Math.exp(-tauBlock);
     }
@@ -1365,6 +1323,7 @@ export function rayMarchingTransmittance(
       terrainM: terrainAt(d),
       surfaceM: terrainAt(d) - curvatureDropM(d),
       terrainBlocked: false,
+      status: 'ok',
       cloudAtRay: clamp(cloudHere, 0, 1),
       precipitation: ring.sample?.precipitation ?? 0,
       cumulativeTau: tauToHere,
@@ -1416,6 +1375,26 @@ function precipAtDistance(rings: ProfileRing[], d: number): number {
     }
   }
   return 0;
+}
+
+/** 按实际区间做降水梯形积分；不足 10km 的首段和尾段也计入。 */
+export function precipitationOpticalDepth(
+  rings: ProfileRing[],
+  fromKm: number,
+  toKm: number,
+  threshold = 0.5,
+): number {
+  if (!(toKm > fromKm) || !rings.length) return 0;
+  const stepKm = 10;
+  let tau = 0;
+  for (let from = fromKm; from < toKm; from += stepKm) {
+    const to = Math.min(from + stepKm, toKm);
+    const avg = (precipAtDistance(rings, from) + precipAtDistance(rings, to)) / 2;
+    if (avg > threshold) {
+      tau += ((1.1 + Math.min(avg, 8) * 0.75) * 0.12 * (to - from)) / stepKm;
+    }
+  }
+  return tau;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1600,6 +1579,8 @@ export interface EngineInput {
    */
   ozoneColumnDu?: number;
   compareModels?: ModelId[];
+  /** 定标灵敏度/验证专用；生产缺省为 1.32，不用于逐场景调分 */
+  vividnessScale?: number;
 }
 
 /** 单次评估的中间量（时序与静态诊断共用） */
@@ -1639,6 +1620,8 @@ interface Snapshot {
   beamDepth: number;
   /** Path 2 造成的有界相对观测对比度；不重复惩罚深暮光的绝对亮度 */
   observedContrast: number;
+  radiativeGeometry: RadiativeGeometry;
+  spectrum: SpectrumSample;
   profile: VerticalProfile;
   aer: { aod: number; pm25: number; dust: number; pm10: number; humidity: number; aerosolAvailable: boolean };
   /** 该帧自己的否决条件（上一版是全局冻结在 eventMs，见 frameGuardsOf 注释） */
@@ -1700,9 +1683,8 @@ const RING_PROXIMITY: readonly number[] = [1.0, 0.94, 0.8, 0.63, 0.46, 0.34];
  *
  * 与上一版的本质区别：
  *
- *  · 透过率来自**解析的逐层光路积分**（`ray.perLevelTransmittance`），
- *    与环无关。同一层云在不同环上的受光条件只取决于「是否可见」与
- *    「离观测者多远」，而不是"τ 差值在最远环必然等于 1"这种伪量。
+ *  · 每个环都以自己的云高、地形和向阳侧云层重定基光路，
+ *    再读取该环的 `ray.perLevelTransmittance`，不使用最远环透过率必然为 1 的伪量。
  *
  *  · 可见性用双地平线判据。4.2km 的云在地平线 231km 之外就看不见了，
  *    不会因为采样环铺到 450km 就凭空变可见。
@@ -2118,46 +2100,32 @@ function evaluateSnapshot(
   sum = unionArea / ROLE_UNION_NORM;
 
   const angstrom = angstromFromAod(aer.dust, aer.pm25);
-  const goldenH = profile.local.heightM['600'];
-  const beam = directSunRgb(
-    sunAltitudeDeg,
-    goldenH,
-    aer.aod,
-    angstrom,
-    Math.max(aer.humidity, profile.local.humidity),
-    ozoneColumnDu,
-    // 气溶胶标高的基准是**当地地面**，不是海平面（第四轮 RES-09）。
-    // 拉萨 3650m 上空的 4.2km 云离地只有 550m，气溶胶几乎没衰减。
-    profile.local.groundMslM,
-  );
-  const tanH = beamTangentHeightM(goldenH, sunAltitudeDeg);
-
-  // ── Path 2：云 → 观测者 的视线光谱消光（2026-11 双路径升级）──
-  //
-  // 此前只算 Path 1（太阳→云）就把云的 RGB 当成"眼睛看到的颜色"。
-  // 真实的晚霞色是两步乘积：Path 1 把白光染成金红，Path 2 在视线路径上
-  // **再**抽掉一轮蓝光。这解释了「天边那一条最红、头顶那一片偏黄」——
-  // 距离越远、仰角越低，Path 2 的气柱越长，红化越彻底。
-  // 同时也解释了蓝调时刻云呈蓝紫：臭氧在 Path 2 继续吃红黄。
-  //
-  // 用**所有有贡献云幕中最强的一层**作为 Path 2 的代表云块。
-  // 只挑黄金层会让纯卷云场景的色度仍由一条不存在的 4.2km 云决定；
-  // 同时必须使用它自己的环距离和位势高度，而不是始终套用 600hPa 高度。
   const contributing = layers.filter((l) => l.contribution > 0);
   const representative = contributing.length
     ? contributing.reduce((a, b) => (b.contribution > a.contribution ? b : a))
     : null;
   const representativeRingKm = representative?.bestRingKm ?? 0;
-  const representativeHeightM = representative?.heightM ?? goldenH;
-  const view = viewPathRgb(
-    representativeRingKm,
-    representativeHeightM,
+  const representativeRingIndex = Math.max(0, profile.rings.findIndex((r) => r.ringKm === representativeRingKm));
+  const representativeRing = representative ? profile.rings[representativeRingIndex] : null;
+  const representativeHeightM = representativeRing?.heightM[representative!.key] ?? profile.local.heightM['600'];
+  const representativeGroundM = representative
+    ? Math.max(terrainM[representativeRingIndex] ?? profile.local.groundMslM, 0)
+    : profile.local.groundMslM;
+  const radiativeGeometry: RadiativeGeometry = {
+    sunAltitudeDeg,
+    cloudMslM: representativeHeightM,
+    groundMslM: representativeGroundM,
+    ringKm: representativeRingKm,
     observerMslM,
-    aer.aod,
+    aod: aer.aod,
     angstrom,
-    Math.max(aer.humidity, profile.local.humidity),
+    humidity: Math.max(aer.humidity, profile.local.humidity),
     ozoneColumnDu,
-  );
+  };
+  const spectrum = sampleSpectrum(radiativeGeometry, [610, 550, 465]);
+  const beam = { rgb: { r: spectrum.direct[0], g: spectrum.direct[1], b: spectrum.direct[2] } };
+  const view = { rgb: { r: spectrum.view[0], g: spectrum.view[1], b: spectrum.view[2] } };
+  const tanH = beamTangentHeightM(representativeHeightM, sunAltitudeDeg);
   const composite = compositeCloudColor(beam.rgb, view.rgb);
   const chroma = colorChroma(composite.color);
   // 红/蓝比必须是**连续**量。上一版用 `b > 1e-6 ? r/b : 1` 做硬阈值：
@@ -2190,12 +2158,13 @@ function evaluateSnapshot(
    * 所以能接管纯度量。不要用气柱长度：气柱在掠射端会撞上 220 的硬上限，
    * 那里 (1−depth) 恒为 0，反而丢掉全部信息。
    */
-  const beamDepth = clamp(tanH / goldenH, 0, 1);
+  const beamDepth = clamp(tanH / Math.max(representativeHeightM, 1), 0, 1);
 
   return {
     timeMs, layers, sum, spectral,
     hue: chroma.hue, chroma: chroma.saturation,
     redBlue, beamMeasurable, beamDepth, observedContrast,
+    radiativeGeometry, spectrum,
     profile, aer, guards, wall, terrainBlockedKm,
   };
 }
@@ -2228,6 +2197,8 @@ export interface FrameGuards {
   lowTopM: number;
   cloudBaseM: number | null;
   visM: number;
+  /** 实测能见度；缺测时由本帧 AOD/RH 反演，判据与文案共用 */
+  effectiveVisM: number;
   observerMslM: number;
   /** 边界层高度 m（霾层厚度） */
   boundaryLayerM: number;
@@ -2375,6 +2346,7 @@ function frameGuardsOf(
     lowTopM,
     cloudBaseM: cloudBase,
     visM,
+    effectiveVisM: effVisM,
     observerMslM,
     boundaryLayerM,
     aboveBoundaryLayer,
@@ -2396,6 +2368,7 @@ function vividnessOf(
     terrainFactor: number;
     wallFactor: number;
   },
+  vividnessScale = 1.32,
 ): number {
   const { spectral, sum, redBlue, beamMeasurable, beamDepth } = snap;
 
@@ -2471,8 +2444,11 @@ function vividnessOf(
   // 下降约 8%。实测可行缩放区间是 [1.0005, 1.3001]，取 1.32 留出
   // 上沿余量（1.31×1.0005≈1.31，1.31×1.30≈1.70 —— 这里取略高于下沿的值，
   // 让十个锚点都落在区间中段而不是贴边）。
-  const VIVIDNESS_SCALE = 1.32;
-  let v = VIVIDNESS_SCALE * sum * stage * spectral.saturationGain * spectral.hazePenalty * purity * snap.observedContrast;
+  let v = vividnessScale * sum * stage * spectral.saturationGain * spectral.hazePenalty * purity * snap.observedContrast;
+  if (snap.profile.clearSky) {
+    const clearBase = (0.016 + 0.040 * stage) * spectral.saturationGain;
+    v = Math.max(v, clearBase);
+  }
 
   if (guards.lowLock) v *= 0.30;
   if (guards.fogLock) v *= 0.5;
@@ -2487,13 +2463,6 @@ function vividnessOf(
 
   v += guards.cloudSeaBonus * stage * spectral.saturationGain;
 
-  // 无云天际渐变：上限锁死（天边只剩一条光带）。
-  // 这一档对应「无云可烧，只有瑞利红化的地平线渐变」—— 应该明确落在「微微烧」，
-  // 不能因为定标放大而被推过 0.2 的小烧门槛。
-  if (snap.profile.clearSky) {
-    const clearBase = (0.016 + 0.040 * stage) * spectral.saturationGain;
-    v = Math.max(v, clearBase);
-  }
 
   return compressVividness(Math.max(v, 0));
 }
@@ -2802,7 +2771,7 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
       // 同一方向的光路在 −20min 与 +40min 遭遇的遮挡不同。
       terrainFactor: snap.terrainBlockedKm !== null ? 0.22 : 1,
       wallFactor: snap.wall.factor,
-    });
+    }, input.vividnessScale);
     series.push({
       offsetMin: s.offsetMin,
       timeMs: s.timeMs,
@@ -2934,14 +2903,16 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
       afterglowSeen = true;
     }
   }
-  // 窗口取「峰值 ± 6 min」，并收敛到真实采样格点
   if (afterglowSeen) {
-    afterglowFromMin = Math.max(TIMELINE_START_MIN, Math.round((afterglowFromMin - 6) / 2) * 2);
-    afterglowToMin = Math.min(TIMELINE_END_MIN, Math.round((afterglowToMin + 6) / 2) * 2);
-  } else {
-    // 完全没落进紫光角度带（例如极昼、或时序窗太短）：退回名义窗口
-    afterglowFromMin = 20;
-    afterglowToMin = 35;
+    afterglowFromMin = Math.round((afterglowFromMin - 6) / 2) * 2;
+    afterglowToMin = Math.round((afterglowToMin + 6) / 2) * 2;
+    if (input.mode === 'sunrise') {
+      afterglowFromMin = Math.max(TIMELINE_START_MIN, afterglowFromMin);
+      afterglowToMin = Math.min(0, afterglowToMin);
+    } else {
+      afterglowFromMin = Math.max(0, afterglowFromMin);
+      afterglowToMin = Math.min(TIMELINE_END_MIN, afterglowToMin);
+    }
   }
   const afterglowProbability = clamp(afterglowVivid / 1.05, 0, 0.92);
 
@@ -2953,7 +2924,9 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
     peakVividness: peak.vividness,
     peakScore: peak.score,
     afterglowProbability,
-    afterglowWindow: { fromMin: afterglowFromMin, toMin: afterglowToMin },
+    afterglowWindow: afterglowSeen && afterglowVivid > 0 && afterglowToMin >= afterglowFromMin
+      ? { fromMin: afterglowFromMin, toMin: afterglowToMin }
+      : null,
     afterglowPeakVividness: compressVividness(afterglowVivid),
   };
 
@@ -2972,19 +2945,22 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
   };
 
   if (peakSnap.terrainBlockedKm !== null) {
-    // detail 需要切断点处的光线/地形高度：用峰值帧参数重放一次本地光路
-    // （地形切断是逐帧量，eventMs 的光路不能描述峰值时刻的画面）。
     const blockKm = peakSnap.terrainBlockedKm;
-    const peakRay = rayMarchingTransmittance(
-      peakSnap.profile.local.heightM['600'],
-      peak.altitudeDeg,
-      peakSnap.profile.rings,
-      terrainM,
-      { cotFactor: primaryCot },
-    );
-    const oku = peakRay.stations.find((st) => st.ringKm === blockKm);
-    const rayH = oku ? Math.round(oku.rayHeightM) : null;
-    const terrM = oku ? Math.round(oku.terrainM) : null;
+    const targetM = peakSnap.profile.local.heightM['600'];
+    const rayH = Math.round(rayHeightM(targetM, peak.altitudeDeg, blockKm));
+    const distances = peakSnap.profile.rings.map((r) => r.ringKm);
+    const blockTerrain = (() => {
+      if (!distances.length) return 0;
+      if (blockKm <= distances[0]) return terrainM[0] ?? 0;
+      for (let i = 0; i < distances.length - 1; i++) {
+        if (blockKm <= distances[i + 1]) {
+          const f = (blockKm - distances[i]) / Math.max(distances[i + 1] - distances[i], 1e-6);
+          return lerp(terrainM[i] ?? 0, terrainM[i + 1] ?? 0, f);
+        }
+      }
+      return terrainM[terrainM.length - 1] ?? 0;
+    })();
+    const terrM = Math.round(blockTerrain);
     veto = {
       active: true,
       kind: 'terrain',
@@ -3022,7 +2998,7 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
       active: true,
       kind: 'haze',
       title: '近地层霾层',
-      detail: `能见度仅 ${(peakGuards.visM / 1000).toFixed(1)}km（但露天云量不高），米氏散射把暖光洗白、对比度下降。抬高机位可越过浅霾层。`,
+      detail: `有效能见度仅 ${(peakGuards.effectiveVisM / 1000).toFixed(1)}km（露天云量不高），米氏散射把暖光洗白、对比度下降。抬高机位可越过浅霾层。`,
       penalty: 0.72,
     };
   } else if (peakGuards.overcastLock) {
@@ -3171,6 +3147,7 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
     let total = 0;
     for (const ring of bundle.models[model]?.rings ?? []) {
       for (const sample of ring.samples) {
+        if (Math.abs(sample.timeMs - eventMs) > 90 * 60000) continue;
         for (const k of LEVEL_KEYS) {
           total++;
           if ((sample.cloudValid?.[k] ?? true) && Number.isFinite(sample.cloud[k])) valid++;
@@ -3186,6 +3163,15 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
   // 实测同一份数据 GFS 从 0.33 掉到 0.003（差 100 倍），而 MultiModelCard
   // 的设计意图正是让用户点击主源来对比 —— 这个功能因此自相矛盾。
   const modelPeaks = compare.map((m) => {
+    if (m === primaryModel) {
+      return {
+        model: m,
+        label: bundle.models[m].label,
+        peakVividness: timeline.peakVividness,
+        peakScore: timeline.peakScore,
+        series: series.map((s) => s.vividness),
+      };
+    }
     const cot = cotFactorFor(m);
     const vals = grid.samples.map((s) => {
       const snap = evaluateSnapshot(bundle, m, terrainM, s.timeMs, s.altitudeDeg, observerMslM, ozoneDu, ozoneMeasured, s.azimuthDeg, cot);
@@ -3198,10 +3184,9 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
         thickDeckLock: g.thickDeckLock,
         deepConvection: g.deepConvection,
         cloudSeaBonus: g.cloudSeaActive ? 0.16 * g.cloudSeaLowCover : 0,
-        // 逐帧逐模型：每个模型吃自己那份剖面算出的地形/云墙否决
         terrainFactor: snap.terrainBlockedKm !== null ? 0.22 : 1,
         wallFactor: snap.wall.factor,
-      });
+      }, input.vividnessScale);
     });
     const pk = vals.length ? Math.max(...vals) : 0;
     return {
@@ -3211,7 +3196,7 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
       peakScore: scoreOf(pk),
       series: vals,
     };
-  });
+  }).filter((m) => cloudCoverageOf(m.model) > 0);
 
   const comparablePeaks = modelPeaks.filter((m) => cloudCoverageOf(m.model) >= 0.5);
   const hasAgreement = comparablePeaks.length >= 2;
@@ -3233,13 +3218,14 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
     let heightValid = 0;
     let heightTotal = 0;
     let hasHeightValidity = false;
-    for (const m of compare) {
+    for (const m of [primaryModel]) {
       const ds = bundle.models[m];
       if (!ds.rings.length) continue;
       for (const ring of ds.rings) {
         ringCount++;
-        if (ring.samples.length >= 2) ringsWithSamples++;
-        for (const sample of ring.samples) {
+        const eventSamples = ring.samples.filter((sample) => Math.abs(sample.timeMs - eventMs) <= 90 * 60000);
+        if (eventSamples.length > 0) ringsWithSamples++;
+        for (const sample of eventSamples) {
           for (const k of LEVEL_KEYS) {
             cloudTotal++;
             if ((sample.cloudValid?.[k] ?? true) && Number.isFinite(sample.cloud[k])) cloudValid++;
@@ -3285,13 +3271,18 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
     );
   })();
 
-  // 置信度 = 模型一致性 × 数据完整度
-  // 两个因子都要：三源一致但数据缺失 → 不能给高置信；
-  // 数据齐全但三源打架 → 也不能给高置信。
-  //
-  // 注意这里的变量语义：`disagreement` 才是"模型打架"的程度。
-  const uncertainty = clamp(disagreement * 0.8 + (1 - completeness) * 0.6, 0, 0.95);
-  const confidence = clamp(completeness * (1 - 0.55 * disagreement), 0, 0.97);
+  const primaryComparable = cloudCoverageOf(primaryModel) >= 0.5;
+  const modelCoverage = compare.length > 1 && primaryComparable
+    ? clamp((comparablePeaks.length - 1) / (compare.length - 1), 0, 1)
+    : 0;
+  const crossValidationFactor = 0.65 + 0.35 * modelCoverage;
+  const agreementFactor = hasAgreement ? 1 - 0.55 * disagreement : 1;
+  const uncertainty = clamp(
+    disagreement * 0.8 + (1 - completeness) * 0.6 + (1 - modelCoverage) * 0.35,
+    0,
+    0.95,
+  );
+  const confidence = clamp(completeness * crossValidationFactor * agreementFactor, 0, 0.97);
 
   // ── 丁达尔 ──
   // 丁达尔需要「有云可挡、也有缝可透」：中云 10%~70% 的过渡带最理想。
@@ -3386,6 +3377,8 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
     uncertainty,
     modelDisagreement: disagreement,
     completeness,
+    primaryCompleteness: completeness,
+    modelCoverage,
     modelAgreement: agreement,
 
     eventMs,
@@ -3404,7 +3397,7 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
     veto,
     cloudSeaReversal: peakGuards.cloudSeaActive,
     cloudSeaBonus: peakGuards.cloudSeaActive
-      ? 0.16 * peakGuards.cloudSeaLowCover * peakSnap.spectral.saturationGain
+      ? 0.16 * peakGuards.cloudSeaLowCover * peak.stage * peakSnap.spectral.saturationGain
       : 0,
 
     timeline,
@@ -3427,6 +3420,11 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
       ringScores: rings.map((r) => r.score),
       /** 主源的整场 COT 标定乘子 —— 截面图必须与主评分同源（审查 P1） */
       cotFactor: primaryCot,
+      radiativeGeometry: peakSnap.radiativeGeometry,
+      spectrum: sampleSpectrum(
+        peakSnap.radiativeGeometry,
+        Array.from({ length: 41 }, (_, i) => 380 + (i / 40) * 400),
+      ),
       layerDebug: peakSnap.layers.map((l) => ({
         key: l.key,
         cover: l.cover * 100,
@@ -3481,6 +3479,7 @@ export function buildCrossSection(
   const terrainM = bundle.terrain.map((t) => t.elevationM);
   const ray = rayMarchingTransmittance(target, sunAltitudeDeg, profile.rings, terrainM, {
     cotFactor: opts.cotFactor,
+    refLevel: targetLevel,
   });
 
   const levels = LEVEL_KEYS.map((k) => ({

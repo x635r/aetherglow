@@ -48,9 +48,8 @@ export function RayMarchCard() {
   const baseEventMs = p?.eventMs ?? resolved?.eventMs ?? null;
   const activeModel = p?.primaryModel ?? query.primaryModel;
   const activeCot = p?.debug.cotFactor;
-  // renderSection 需要 **MSL**（与 bundle 里的 heightM 同基准），
-  // 而 `query.observerHeightM` 是 AGL。有 `p` 时必须用 `p.observerHeightM`。
-  const activeObserverMsl = p?.observerHeightM ?? query.observerHeightM;
+  // buildCrossSection 接收 AGL，并在内部加一次地面 DEM；传 MSL 会在高原重复加高程。
+  const activeObserverAgl = p?.observerAglM ?? query.observerHeightM;
 
   const timeMs = useMemo(() => {
     if (baseEventMs == null) return Date.now();
@@ -81,13 +80,13 @@ export function RayMarchCard() {
       model: activeModel,
       timeMs,
       sunAltitudeDeg: sun.altitude,
-      observerHeightM: activeObserverMsl,
+      observerHeightM: activeObserverAgl,
       focusLevel,
       // 与主评分同源：COT 乘子来自预测结果，平流修正用当前帧太阳方位
       cotFactor: activeCot,
       sightAzimuthDeg: sun.azimuth,
     });
-  }, [bundle, size.w, size.h, activeModel, timeMs, sun.altitude, sun.azimuth, activeObserverMsl, focusLevel, activeCot]);
+  }, [bundle, size.w, size.h, activeModel, timeMs, sun.altitude, sun.azimuth, activeObserverAgl, focusLevel, activeCot]);
 
   useEffect(() => {
     draw();
@@ -123,7 +122,7 @@ export function RayMarchCard() {
   return (
     <Panel
       className="col-span-full xl:col-span-8"
-      title="三维光路大气剖面 · Ray-Marching Cross-Section"
+      title="光路剖面"
       subtitle={
         p
           ? `沿太阳方位角 ${p.sunAzimuthDeg.toFixed(0)}°（${p.tactical.directionLabel}）的 0–500km 垂直剖面。虚线为等压面，黄线为受光层光路，红叉表示被地形切断。`
@@ -249,7 +248,7 @@ export function RayMarchCard() {
           <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
             <MiniStat label="太阳高度" value={`${sun.altitude >= 0 ? '+' : ''}${sun.altitude.toFixed(2)}°`} />
             <MiniStat label="太阳方位" value={`${sun.azimuth.toFixed(0)}°`} />
-            <MiniStat label="观测高度" value={`${query.observerHeightM} m`} />
+            <MiniStat label="观测高度" value={`${activeObserverAgl} m AGL`} />
             <MiniStat
               label="此刻鲜艳度"
               value={(() => {

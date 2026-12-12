@@ -881,6 +881,71 @@ export function ozoneShellAirmass(cloudMslM: number, alphaDeg: number): number {
  * 直射太阳光到达目标云层后的 RGB 透过率（0~1）。
  * 三通道分开积分 → 色相与饱和度是算出来的，不是配出来的。
  */
+export interface RadiativeGeometry {
+  sunAltitudeDeg: number;
+  cloudMslM: number;
+  groundMslM: number;
+  ringKm: number;
+  observerMslM: number;
+  aod: number;
+  angstrom: number;
+  humidity: number;
+  ozoneColumnDu: number;
+}
+
+export interface SpectrumSample {
+  wavelengthsNm: number[];
+  direct: number[];
+  view: number[];
+  observed: number[];
+}
+
+export function directSunTransmittanceAt(nm: number, geometry: RadiativeGeometry): number {
+  const { rayleigh, aerosol } = directBeamAirmass(
+    geometry.cloudMslM,
+    geometry.sunAltitudeDeg,
+    900,
+    geometry.groundMslM,
+  );
+  const hygro = 1 + Math.pow(clamp((geometry.humidity - 55) / 45, 0, 1), 2) * 1.15;
+  const lam = nm / 550;
+  const tauRay = TAU_R550 * Math.pow(lam, -4) * rayleigh;
+  const tauAer = geometry.aod * hygro * Math.pow(lam, -geometry.angstrom) * aerosol;
+  const tauO3 = tauO3FromColumn(geometry.ozoneColumnDu) * ozoneExtinctionRel(nm) *
+    ozoneShellAirmass(geometry.cloudMslM, geometry.sunAltitudeDeg);
+  return Math.exp(-(tauRay + tauAer + tauO3));
+}
+
+export function viewPathTransmittanceAt(nm: number, geometry: RadiativeGeometry): number {
+  const dropM = curvatureDropM(geometry.ringKm);
+  const dhKm = (geometry.cloudMslM - dropM - geometry.observerMslM) / 1000;
+  const elevationDeg = (Math.atan2(dhKm, Math.max(geometry.ringKm, 1e-3)) * 180) / Math.PI;
+  const slantFactor = kastenYoungAirmass(clamp(elevationDeg, 0, 90));
+  const z1 = Math.max(geometry.observerMslM, 0) / 1000;
+  const z2 = Math.max(geometry.cloudMslM, 0) / 1000;
+  const raySubCol = Math.max(Math.abs(Math.exp(-z1 / H_RAYLEIGH) - Math.exp(-z2 / H_RAYLEIGH)), 0.05);
+  const aerSubCol = Math.max(Math.abs(Math.exp(-z1 / H_AEROSOL) - Math.exp(-z2 / H_AEROSOL)), 0.08);
+  const o3SubCol = 0.1 * raySubCol;
+  const hygro = 1 + Math.pow(clamp((geometry.humidity - 55) / 45, 0, 1), 2) * 1.15;
+  const lam = nm / 550;
+  const tauRay = TAU_R550 * Math.pow(lam, -4) * slantFactor * raySubCol;
+  const tauAer = geometry.aod * hygro * Math.pow(lam, -geometry.angstrom) * slantFactor * aerSubCol;
+  const tauO3 = tauO3FromColumn(geometry.ozoneColumnDu) * ozoneExtinctionRel(nm) * slantFactor * o3SubCol;
+  return Math.exp(-(tauRay + tauAer + tauO3));
+}
+
+/** 主评分与光谱图的唯一逐波长入口；observed = Path 1 × Path 2。 */
+export function sampleSpectrum(geometry: RadiativeGeometry, wavelengthsNm: number[]): SpectrumSample {
+  const direct = wavelengthsNm.map((nm) => directSunTransmittanceAt(nm, geometry));
+  const view = wavelengthsNm.map((nm) => viewPathTransmittanceAt(nm, geometry));
+  return {
+    wavelengthsNm: [...wavelengthsNm],
+    direct,
+    view,
+    observed: wavelengthsNm.map((_, i) => direct[i] * view[i]),
+  };
+}
+
 export function directSunRgb(
   alphaDeg: number,
   cloudMslM: number,
@@ -896,27 +961,12 @@ export function directSunRgb(
   groundElevationM = 0,
 ): { rgb: RgbColor; rayleighAirmass: number; aerosolAirmass: number; rangeKm: number } {
   const { rayleigh, aerosol, rangeKm } = directBeamAirmass(cloudMslM, alphaDeg, 900, groundElevationM);
-  const hygro = 1 + Math.pow(clamp((rh - 55) / 45, 0, 1), 2) * 1.15;
-  const tauO3Vert = tauO3FromColumn(ozoneColumnDu);
-  // 臭氧走**自己的**球壳弦长几何，不跟 Rayleigh 共用气柱。
-  // 必须传 (云高, 太阳高度角) —— 上一版只传切点高度，而切点高度在
-  // α ≥ 0 时恒等于云高，导致气团不随太阳角变化（第七轮 P0-01）。
-  const o3Airmass = ozoneShellAirmass(cloudMslM, alphaDeg);
-
+  const geometry: RadiativeGeometry = {
+    sunAltitudeDeg: alphaDeg, cloudMslM, groundMslM: groundElevationM,
+    ringKm: 0, observerMslM: groundElevationM, aod, angstrom, humidity: rh, ozoneColumnDu,
+  };
   const rgb: RgbColor = { r: 0, g: 0, b: 0 };
-  for (const ch of ['r', 'g', 'b'] as const) {
-    const lam = LAMBDA[ch] / 550;
-    const tauRay = TAU_R550 * Math.pow(lam, -4) * rayleigh;
-    const tauAer = aod * hygro * Math.pow(lam, -angstrom) * aerosol;
-    // 臭氧 Chappuis：与 Rayleigh 分开计算。
-    //
-    // **物理方向（别写反）**：Chappuis 带在 575–620nm（红黄区）吸收最强，
-    // 在 465nm 几乎为零。所以臭氧增多吃掉的正是**红光**，使蓝紫相对占比升高、
-    // r/b 变小。这与 Rayleigh 的"吃蓝"方向相反，所以两者在暮光里是竞争关系 ——
-    // 也正是真实暮光在"金橙 ↔ 品红/蓝紫"两种色相间摆动的物理原因。
-    const tauO3 = tauO3Vert * ozoneExtinctionRel(LAMBDA[ch]) * o3Airmass;
-    rgb[ch] = Math.exp(-(tauRay + tauAer + tauO3));
-  }
+  for (const ch of ['r', 'g', 'b'] as const) rgb[ch] = directSunTransmittanceAt(LAMBDA[ch], geometry);
   return { rgb, rayleighAirmass: rayleigh, aerosolAirmass: aerosol, rangeKm };
 }
 
@@ -1017,27 +1067,15 @@ export function viewPathRgb(
     Math.abs(Math.exp(-z1 / H_RAYLEIGH) - Math.exp(-z2 / H_RAYLEIGH)),
     0.05,
   );
-  const aerSubCol = Math.max(
-    Math.abs(Math.exp(-z1 / H_AEROSOL) - Math.exp(-z2 / H_AEROSOL)),
-    0.08,
-  );
-  // 对流层内的云（<12km）到地面的视线**不穿过** 22km 的臭氧主层，
-  // 只含约 10% 的对流层本底臭氧。把它按整层算会高估臭氧 3–20 倍。
-  const o3SubCol = 0.1 * raySubCol;
 
   const airmass = slantFactor * raySubCol;
 
-  const hygro = 1 + Math.pow(clamp((rh - 55) / 45, 0, 1), 2) * 1.15;
-  const tauO3Vert = tauO3FromColumn(ozoneColumnDu);
-
+  const geometry: RadiativeGeometry = {
+    sunAltitudeDeg: 0, cloudMslM, groundMslM: 0, ringKm: distKm,
+    observerMslM: observerM, aod, angstrom, humidity: rh, ozoneColumnDu,
+  };
   const rgb: RgbColor = { r: 0, g: 0, b: 0 };
-  for (const ch of ['r', 'g', 'b'] as const) {
-    const lam = LAMBDA[ch] / 550;
-    const tauRay = TAU_R550 * Math.pow(lam, -4) * slantFactor * raySubCol;
-    const tauAer = aod * hygro * Math.pow(lam, -angstrom) * slantFactor * aerSubCol;
-    const tauO3 = tauO3Vert * ozoneExtinctionRel(LAMBDA[ch]) * slantFactor * o3SubCol;
-    rgb[ch] = Math.exp(-(tauRay + tauAer + tauO3));
-  }
+  for (const ch of ['r', 'g', 'b'] as const) rgb[ch] = viewPathTransmittanceAt(LAMBDA[ch], geometry);
   return { rgb, elevationDeg, airmass };
 }
 

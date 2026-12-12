@@ -1194,3 +1194,88 @@ DU 220 vs 550 在 α=10° 时 r 通道差 **18%**（修复前 0%）。
 - golden 灵敏度实测：`VIVIDNESS_SCALE` +1% → 10 项全部失败
 - 浏览器 1280px：DOM 最小字号 11px、InfoTip `clippers=[]`、ARIA tabs 完整、
   方向键切换生效、`scrollWidth` 1271 < 1280
+
+
+---
+
+## 第八轮：跨模块契约修复与生产同源回归（2026-12-05）
+
+审查依据：`docs/AUDIT-2026-12-05.md`（基线 `main @ 556c3da`）。
+本轮只实施可以由调用链、数值探针和独立不变量确定的修复；没有调整
+`VIVIDNESS_SCALE`（仍为 1.32），没有实施需要二流/DISORT 或真实标签才能判断优劣的算法消融。
+
+### P1：数据、有效性与几何
+
+- **模型子集缓存**：整包缓存新增 `modelsPresent`，旧缓存按实际非空模型序列推导。
+  ECMWF 子集之后请求 ECMWF+GFS 时只补拉 GFS 的 forecast；空气质量与地形复用。
+  过期缓存只有在请求模型全部存在时才允许网络失败兜底，不再返回空模型冒充完整结果。
+- **模型启用**：`toggleModel` 检查事件时刻 ±90min 内的真实样本，不再只看六环数组。
+  合法 0% 云量样本算已加载；`samples=[]` 必须补拉。空模型也从 `modelPeaks` 和分歧统计剔除。
+- **局部时效**：云量、位势高度、风向、层温湿度和标量统一要求目标时刻附近 ≤90min
+  有有效样本；云量平流按实际回溯时刻检查。超时返回未知/兜底值，不再把任意远旧样本外推。
+- **晴空三态**：`VerticalProfile.cloudState = clear/cloudy/unknown`。
+  有确定云量为 cloudy；全部相关地上层有效且云量 <5% 才是 clear；其余为 unknown。
+  地下层从分母剔除，不作为无云证据，也不全局否决高原晴空。
+- **近场标量**：所有标量按 `scalarValid` 重新归一；借用只看有效性，不看 `value > 0`。
+  合法 BLH/冻结层 0m 不会被其他模型覆盖；`scalarSources` 记录主源或借用来源。
+- **MSL/AGL**：`RayMarchCard` 改传 `observerAglM`，底部读数使用同一预测快照。
+  地面 3650m + AGL 0/300 的剖面观测高度严格为 3650/3950m。
+- **代表云块**：Path 1 和 Path 2 共用贡献最大层的最佳环高度、距离和地面高程。
+  纯高云不再由无关的本地 600hPa 高度决定；零贡献时才显式回退到本地黄金层几何。
+- **降水尾段**：`precipitationOpticalDepth` 按 `[from,min(from+10,to)]` 的实际长度梯形积分。
+  2mm/h 时 5/10/15/20km 的 τ 分别为 0.156/0.312/0.468/0.624。
+- **剖面参考层**：`buildCrossSection` 传 `refLevel: targetLevel`，所有目标层汇总与该层值严格一致。
+
+### P1：置信度与光谱
+
+- 完整度只统计事件窗内的**主源**样本，新增 `primaryCompleteness` 和 `modelCoverage`。
+  单源覆盖为 0；两个或更多模型时，覆盖只统计除主源外真正可比的模型。
+- `confidence = primaryCompleteness × (0.65 + 0.35×modelCoverage) × agreementFactor`。
+  仅 ≥2 个可比模型时 `agreementFactor = 1−0.55×disagreement`，否则为 1；
+  单源不再获得一致性奖励。综合不确定性另加 `0.35×(1−modelCoverage)`。
+- 主源的 31 帧直接复用到 `modelPeaks`，不再为对照重复计算一次主源。
+- `sampleSpectrum` 成为 Path 1/Path 2 的唯一逐波长入口；旧 RGB 包装也调用同一实现。
+  主评分采样 610/550/465nm，UI 采样 380–780nm，共用峰值帧 `radiativeGeometry`。
+  UI 不再使用固定 Ångström、单高斯臭氧或最大值归一化伪造“到达光谱”。
+
+### P2：诊断、否决与文案
+
+- `FrameGuards.effectiveVisM` 统一霾判据与文案；缺测时不再显示“能见度 0.0km”。
+- 地形否决直接按阻断距离计算 `rayHeightM` 和插值地形，不再精确查找整公里站点。
+- 删除未实现的 `originRingKm`、`extinctionKappa` 和渲染器 `curvatureGain` 公开参数。
+- 站点按 `[0,d]` 重算非线性云 τ 与降水 τ，不按全路径长度线性拆分；
+  新增 `ok/ground-shadow/terrain-blocked/out-of-range` 四种状态。
+- 晴空保底移到所有 guards 之前；有效 0% 汇总云量也参与单层一致性校验。
+- 无有效二烧峰值时 `afterglowWindow=null`；朝霞窗口限制在事件前，晚霞限制在事件后。
+- `cloudSeaBonus` 报告值补上峰值帧 `stage`，与实际加分一致。
+- `clearCache` 用标准 `Storage.length/key(i)` 清理全部 `aetherglow:` 缓存，保留其他应用数据。
+- 多模型卡片按真实覆盖显示“无交叉验证/交叉验证不完整”；模型一致不再写成出行保证。
+
+### 回测、测试与探针
+
+- `dateGroupedCV` 改 rolling-origin：阈值只由测试日期之前的样本选择，不用未来日期训练。
+- `grade|burn` 只在真实会烧样本上评估 `gradeIfBurn`；集合概率单独输出 Brier/BSS/AUC、
+  可靠度和集合覆盖率，缺测不当成 0。输出增加每档样本数与召回率。
+- `cloudLevelBands` 导出生产层带；旧测试不再复制另一套边界公式。
+- golden 灵敏度通过 `vividnessScale` 跑两次真实引擎，不再只做 `baseline×1.01` 算术判断。
+- 修正探针的 `levelHumidity` 字段名和峰值 hue 来源；SVG 审计真正检查子节点字号并会失败退出。
+- 三套测试夹具的低/中/高汇总改由对应等压面最大值派生，消除“汇总 0%、单层 90%”的无意输入；
+  没有为保旧 golden 放宽生产一致性规则。朝霞测试的天气序列随事件整体平移，符合新时效契约。
+
+### Golden 与验证
+
+七个场景因代表云块与一致性修复更新基线，未调标尺：
+
+- 洁净黄金层 0.8148→0.7871；双层典型 0.9688→0.9401；纯卷云 0.5249→0.4825。
+- 整层阴天 0.0309→0.0422；重霾 0.0582→0.0555；水晶天 0.8620→0.8334。
+- 黄金层+满铺卷云 0.8561→0.9743；其余三个场景不变。
+
+实际执行 `npm.cmd run typecheck && npm.cmd test && npm.cmd run build`：13 个测试文件、
+**348 项测试全部通过**；JS 455.42 kB / gzip 159.17 kB，CSS 36.87 kB / gzip 8.43 kB。
+`node scratch/svg-font-audit.mjs` 通过；修复了审计新发现的 10.96px 字号边界（现约 11.1px）。
+内置浏览器在 1280px 和 375px 下完成渲染、光谱/物理/多源标签、方向键与缓存提示检查，
+未见横向溢出或卡片破裂。页面显示过实时同步和三源结果，但未独立核验响应字段或配额。
+
+未执行 `npm run validate`：本机 `node_modules` 缺少 `tsx`，且未进行真实标签批量回测；
+没有安装依赖。没有真实观测标签，不能据此宣称现实准确率提高。分段云场消光、漫射覆盖率、
+空间一致积分、COT 重叠与多重散射仍待独立参考解或标签消融，不在本轮“修复完成”的范围内。

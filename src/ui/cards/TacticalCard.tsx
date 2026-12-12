@@ -76,7 +76,7 @@ export function TacticalCard({ p }: { p: SunsetPredictionOutput }) {
   return (
     <Panel
       className="col-span-full xl:col-span-5"
-      title="摄影师机位战术"
+      title="拍摄策略与机位"
       subtitle="改变机位高度会实时重算低云遮挡与云海反转"
       right={<InfoTip text="AGL = Above Ground Level（离地高度）。无人机法规上限通常 120m，本工具支持 0–2000m 用于模拟高山/航拍机位。" />}
     >

@@ -1,10 +1,6 @@
 /**
- * SVG 字号审计：`fontSize` 是 viewBox 单位，实际渲染字号 =
- * fontSize × (显示宽度 / viewBox 宽度)。这个脚本检查源码里每个
- * <svg> 的 viewBox 宽度是否与固定的展示宽度匹配，避免"字面 12px
- * 实际渲染 8px"这种隐形踩线。
- *
- * 用法：node scratch/svg-font-audit.mjs
+ * 检查固定展示宽度 SVG 的子节点实际字号：fontSize × displayWidth / viewBoxWidth。
+ * 用法：node scratch/svg-font-audit.mjs（在仓库根目录）。
  */
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -18,24 +14,30 @@ function walk(dir, acc = []) {
   return acc;
 }
 
+let checked = 0;
 let bad = 0;
 for (const f of walk('src/ui')) {
   const src = readFileSync(f, 'utf8');
-  // 找 <svg ...viewBox="0 0 W H"...width={N}...> 或 width="N"
-  const re = /<svg[^>]*viewBox=(?:"0 0 (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)"|\{`0 0 \$\{(\w+)\} \$\{(\w+)\}`\})[^>]*>/g;
-  for (const m of src.matchAll(re)) {
-    const vb = Number(m[1] ?? 0) || null;
-    const tag = m[0];
-    const wm = tag.match(/width=\{(\d+)\}|width="(\d+)"/);
-    const displayW = wm ? Number(wm[1] ?? wm[2]) : null;
-    if (!vb || !displayW) continue;
-    const scale = displayW / vb;
-    const fonts = [...tag.matchAll(/fontSize="(\d+(?:\.\d+)?)"/g)].map((x) => Number(x[1]));
-    // fontSize 可能出现在子节点上，这里只报该 svg 的固定宽度与缩放
-    console.log(`${f}  viewBox=${vb}  display=${displayW}  scale=${scale.toFixed(3)}`);
-    if (Math.abs(scale - 1) > 0.01) {
-      console.log(`   ⚠ ${f}: SVG 有非 1 缩放，所有 fontSize 需按 ×${scale.toFixed(2)} 换算`);
+  const svgRe = /<svg\b[^>]*>[\s\S]*?<\/svg>/g;
+  for (const match of src.matchAll(svgRe)) {
+    const svg = match[0];
+    const opening = svg.slice(0, svg.indexOf('>') + 1);
+    const vm = opening.match(/viewBox="0 0 (\d+(?:\.\d+)?) \d+(?:\.\d+)?"/);
+    const wm = opening.match(/width=\{(\d+)\}|width="(\d+)"/);
+    if (!vm || !wm) continue;
+    const viewBoxWidth = Number(vm[1]);
+    const displayWidth = Number(wm[1] ?? wm[2]);
+    const scale = displayWidth / viewBoxWidth;
+    const fonts = [...svg.matchAll(/fontSize=(?:"|\{)(\d+(?:\.\d+)?)(?:"|\})/g)].map((x) => Number(x[1]));
+    for (const fontSize of fonts) {
+      checked++;
+      const rendered = fontSize * scale;
+      if (rendered < 11 - 1e-9) {
+        bad++;
+        console.error(`${f}: fontSize=${fontSize} × scale=${scale.toFixed(3)} → ${rendered.toFixed(2)}px < 11px`);
+      }
     }
   }
 }
-console.log(bad === 0 ? '\n审查完成：宽高比已显式固定的 SVG 不会随容器缩放' : '');
+console.log(`\n审查完成：检查 ${checked} 个固定宽度 SVG 子节点字号，${bad} 个低于 11px。`);
+if (bad > 0) process.exitCode = 1;

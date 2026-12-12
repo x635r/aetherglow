@@ -13,6 +13,7 @@ import {
   brier,
   brierSkill,
   confusionMatrix,
+  dateGroupedCV,
   normalizeObservedLabel,
   parseLabels,
   reliabilityTable,
@@ -198,5 +199,33 @@ describe('观测标签归一化', () => {
     expect(normalizeObservedLabel('unknown')).toBeNull();
     expect(normalizeObservedLabel('1.01')).toBeNull();
     expect(normalizeObservedLabel('-0.01')).toBeNull();
+  });
+});
+
+
+describe('rolling-origin 日期交叉验证', () => {
+  it('阈值只由测试日期之前的样本选择，未来折不参与训练', () => {
+    const dates = ['2026-01-01', '2026-01-02', '2026-01-03', '2026-01-04'];
+    const preds = [0.1, 0.9, 0.2, 0.8];
+    const obs = [0, 1, 0, 1];
+    const rows = dateGroupedCV(dates, preds, obs, 5)!;
+    expect(rows.map((r) => r.fold)).toEqual([1, 2, 3]);
+    expect(rows.map((r) => r.trainN)).toEqual([1, 2, 3]);
+    expect(rows.map((r) => r.testN)).toEqual([1, 1, 1]);
+    expect(rows[0].threshold).toBeCloseTo(0.11, 12);
+    expect(rows[1].threshold).toBeGreaterThan(0.1);
+    expect(rows[1].threshold).toBeLessThan(0.5);
+    expect(rows[2].threshold).toBeGreaterThan(rows[1].threshold);
+    expect(rows[2].tssTest).toBe(1);
+  });
+
+  it('同一日期的多条样本一起进入测试折，日期不足时拒绝交叉验证', () => {
+    const rows = dateGroupedCV(
+      ['2026-01-01', '2026-01-02', '2026-01-02', '2026-01-03'],
+      [0.1, 0.8, 0.9, 0.2], [0, 1, 1, 0], 5,
+    )!;
+    expect(rows[0].testN).toBe(2);
+    expect(rows[1].trainN).toBe(3);
+    expect(dateGroupedCV(['2026-01-01', '2026-01-02'], [0.1, 0.9], [0, 1])).toBeNull();
   });
 });

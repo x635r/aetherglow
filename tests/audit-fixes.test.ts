@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  cloudLevelBands,
   compassLabel,
   parseVerticalCloudProfile,
   predictSunset,
@@ -298,6 +299,13 @@ describe('审查修复：NEW-03 朝霞 COT 参考时刻必须用辐射窗口中�
     // 引擎应按各自 mode 找到太阳高度角相近的参考时刻。
     const isSunrise = mode === 'sunrise';
     const eventMs = isSunrise ? Date.UTC(2026, 10, 3, 22, 40) : Date.UTC(2026, 10, 3, 9, 5);
+    const shiftMs = eventMs - EVENT;
+    for (const ring of b.models.ecmwf.rings) {
+      for (const sample of ring.samples) sample.timeMs += shiftMs;
+    }
+    for (const ring of b.models.ecmwf.aerosol) {
+      for (const sample of ring.samples) sample.timeMs += shiftMs;
+    }
     const p = predictSunset({
       point: { lat: 31.23, lon: 121.47 }, mode, observerHeightM: 0,
       bundle: b, primaryModel: 'ecmwf', timezoneOffsetSeconds: 28800, timezone: 'Asia/Shanghai',
@@ -359,22 +367,15 @@ describe('审查修复：P0-01 臭氧球壳气团方向', () => {
 
 describe('审查修复：P0-02 等压面厚度带不得重叠', () => {
   it('相邻层的高度带必须互不相交', () => {
-    // 复现 bandOf 的划分逻辑（中线分界），断言零重叠
     const H: Record<LevelKey, number> = {
       '1000': 110, '925': 780, '850': 1500, '700': 3000, '600': 4200,
       '500': 5500, '400': 7200, '300': 9200, '250': 10400, '200': 11800,
     };
-    const HALF: Record<LevelKey, number> = {
-      '1000': 200, '925': 350, '850': 500, '700': 700, '600': 700,
-      '500': 800, '400': 850, '300': 900, '250': 1000, '200': 1100,
-    };
-    for (let i = 0; i < LEVEL_KEYS.length - 1; i++) {
-      const lo = LEVEL_KEYS[i];
-      const hi = LEVEL_KEYS[i + 1];
-      const boundary = (H[lo] + H[hi]) / 2;
-      const loBandHi = Math.min(boundary, H[lo] + HALF[lo]);
-      const hiBandLo = Math.max(boundary, H[hi] - HALF[hi]);
-      expect(loBandHi, `${lo} 与 ${hi} 仍重叠`).toBeLessThanOrEqual(hiBandLo);
+    const bands = cloudLevelBands(H);
+    expect(bands.map((b) => b.key)).toEqual(LEVEL_KEYS);
+    for (let i = 0; i < bands.length - 1; i++) {
+      expect(bands[i].hi, `${bands[i].key} 与 ${bands[i + 1].key} 仍重叠`)
+        .toBeLessThanOrEqual(bands[i + 1].lo);
     }
   });
 });

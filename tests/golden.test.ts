@@ -30,6 +30,8 @@ const GOLDEN_CHANGELOG = [
     + 'BLH 用 AGL（P1-04）、能见度缺测用真实 AOD（P1-03）、'
     + 'PM/dust 缺测不判水晶天（P1-05）、漫射通道补 phase/cot（P1-06）、'
     + 'purity 改连续 logistic（P1-01）→ 重标定 VIVIDNESS_SCALE 1.31→1.32',
+  '2026-12-05 · 第八轮：Path 1/2 共用最佳环代表云块，云量汇总有效零值参与一致性校验；'
+    + '测试夹具的低/中/高汇总改由对应等压面派生；不调 VIVIDNESS_SCALE',
 ];
 
 /**
@@ -39,16 +41,16 @@ const GOLDEN_CHANGELOG = [
  * 与 `npx vitest run tests/golden.test.ts` 实测得到的。
  */
 const EXPECTED: Record<string, number> = {
-  '洁净天空 · 45% 高积云黄金层': 0.8148,
-  '卷云+高积云双层 · 大烧典型': 0.9688,
-  '纯净卷云满铺 · 紫霞型': 0.5249,
+  '洁净天空 · 45% 高积云黄金层': 0.7871,
+  '卷云+高积云双层 · 大烧典型': 0.9401,
+  '纯净卷云满铺 · 紫霞型': 0.4825,
   '全天无云 · 只有地平线渐变': 0.0711,
   '低云满铺 · 阴天锁死': 0.0091,
-  '整层阴天 600-400 全满': 0.0309,
-  '雾霾浑浊 · 高 AOD 湿': 0.0582,
-  '水晶天 · 低 AOD 高能见度': 0.8620,
+  '整层阴天 600-400 全满': 0.0422,
+  '雾霾浑浊 · 高 AOD 湿': 0.0555,
+  '水晶天 · 低 AOD 高能见度': 0.8334,
   '高原远山遮挡黄金层光路': 0.1452,
-  '黄金层 + 满铺卷云 · 双层大烧': 0.8561,
+  '黄金层 + 满铺卷云 · 双层大烧': 0.9743,
 };
 
 /** 允许的绝对偏差。取 5e-4 —— 比 4 位小数的舍入误差略大，但远小于任何物理改动。 */
@@ -90,11 +92,11 @@ describe('数值回归基线（golden）', () => {
    * 这条测试故意在一个已知场景上施加 1% 扰动，断言它会被检测到。
    * 若将来有人把 TOLERANCE 放大到失去意义，这条会先失败。
    */
-  it('基线灵敏度：1% 的漂移必须可被检测', () => {
+  it('基线灵敏度：真实引擎的定标参数 +1% 必须可被检测', () => {
     const sc = SCENARIOS.find((s) => s.name.includes('水晶天'))!;
-    const baseline = EXPECTED[sc.name];
-    const drifted = baseline * 1.01;
-    const caught = Math.abs(drifted - baseline) > TOLERANCE;
-    expect(caught, 'TOLERANCE 过大，1% 漂移无法被检测').toBe(true);
+    const baseline = run(sc);
+    const drifted = run(sc, 0, 1.32 * 1.01);
+    expect(Math.abs(drifted - baseline)).toBeGreaterThan(TOLERANCE);
+    expect(drifted / baseline).toBeCloseTo(1.01, 6);
   });
 });

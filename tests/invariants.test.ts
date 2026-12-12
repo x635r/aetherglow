@@ -50,7 +50,9 @@ function mkSample(t: number, cover: Partial<Record<LevelKey, number>>, precip = 
   }
   return {
     timeMs: t, cloud, levelHeightM, levelTempC: {},
-    cloudLow: 0, cloudMid: 0, cloudHigh: 0,
+    cloudLow: Math.max(cover['1000'] ?? 0, cover['925'] ?? 0, cover['850'] ?? 0) * 100,
+    cloudMid: Math.max(cover['700'] ?? 0, cover['600'] ?? 0, cover['500'] ?? 0) * 100,
+    cloudHigh: Math.max(cover['400'] ?? 0, cover['300'] ?? 0, cover['250'] ?? 0, cover['200'] ?? 0) * 100,
     cloudTotal: Math.max(...LEVEL_KEYS.map((k) => cloud[k])),
     precipitation: precip, humidity: 55, visibilityM: 25000, surfacePressureHpa: 1013,
   };
@@ -487,20 +489,24 @@ describe('时间轴与二烧', () => {
 
   it('二烧窗口落在紫光实测角度带（α ≈ −1.4° ~ −7.4°，含 0.6° 宽容）', () => {
     const p = predict(ringBundle(() => ({ '600': 0.5, '400': 0.6, '300': 0.55 })));
+    const window = p.timeline.afterglowWindow;
+    expect(window).not.toBeNull();
+    if (!window) return;
     const alphaAt = (off: number) => p.series.find((s) => s.offsetMin === off)?.altitudeDeg ?? NaN;
-    const from = alphaAt(p.timeline.afterglowWindow.fromMin);
-    const to = alphaAt(p.timeline.afterglowWindow.toMin);
+    const from = alphaAt(window.fromMin);
+    const to = alphaAt(window.toMin);
     // 窗口端点应落在紫光可观测区间内（−1.4° 上界 + 0.6° 宽容 → −0.8° 左右起步）
     expect(from).toBeLessThan(-0.3);
     expect(from).toBeGreaterThan(-9);
     expect(to).toBeGreaterThan(-10);
-    expect(p.timeline.afterglowWindow.toMin).toBeGreaterThanOrEqual(p.timeline.afterglowWindow.fromMin);
+    expect(window.toMin).toBeGreaterThanOrEqual(window.fromMin);
   });
 
   it('有高云画布时二烧概率显著高于无高云', () => {
     const withCirrus = predict(ringBundle(() => ({ '600': 0.5, '400': 0.6, '300': 0.6 })));
-    const noCirrus = predict(ringBundle(() => ({ '600': 0.5 })));
+    const noCirrus = predict(ringBundle(() => ({})));
     expect(withCirrus.timeline.afterglowProbability).toBeGreaterThan(noCirrus.timeline.afterglowProbability);
+    expect(noCirrus.timeline.afterglowWindow).toBeNull();
   });
 });
 

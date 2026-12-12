@@ -20,26 +20,28 @@ export function MultiModelCard({
 }) {
   const peaks = p.modelPeaks;
   const vals = peaks.map((m) => m.peakVividness);
-  const min = Math.min(...vals);
-  const max = Math.max(...vals);
+  const min = vals.length ? Math.min(...vals) : 0;
+  const max = vals.length ? Math.max(...vals) : 0;
   const mean = vals.reduce((a, b) => a + b, 0) / Math.max(vals.length, 1);
   const spread = max - min;
+  const hasCrossValidation = p.modelCoverage > 0;
+  const fullCrossValidation = p.modelCoverage === 1;
 
   // **必须用 modelDisagreement，不能用 uncertainty**（审查 P2）：
   // uncertainty = 0.8·分歧 + 0.6·(1−完整度)，把数据缺失也算进了"分歧"。
   // 线上实测曾出现：三源峰值 0.44/0.52/0.02，真实分歧 47.5%，
   // 却因为完整度扣分被显示成 38%，与标题「基本一致」阈值互相打架。
   const d = p.modelDisagreement;
-  const agreeLabel =
-    d < 0.18 ? '高度一致' : d < 0.42 ? '基本一致' : d < 0.7 ? '存在分歧' : '分歧显著';
-  const agreeColor = d < 0.18 ? '#38e8d0' : d < 0.42 ? '#7dd3fc' : d < 0.7 ? '#ffb340' : '#ff6b6b';
+  const agreementLabel = d < 0.18 ? '高度一致' : d < 0.42 ? '基本一致' : d < 0.7 ? '存在分歧' : '分歧显著';
+  const agreeLabel = !hasCrossValidation ? '无交叉验证' : fullCrossValidation ? agreementLabel : `交叉验证不完整 · ${agreementLabel}`;
+  const agreeColor = !hasCrossValidation ? '#94a3b8' : d < 0.18 ? '#38e8d0' : d < 0.42 ? '#7dd3fc' : d < 0.7 ? '#ffb340' : '#ff6b6b';
 
   return (
     <Panel
       className="col-span-full sm:col-span-6 lg:col-span-3 xl:col-span-2"
       title="多模型交叉验证"
-      subtitle={`${agreeLabel} · 分歧 ${(d * 100).toFixed(0)}%`}
-      right={<InfoTip text="分歧度 = 峰值极差 /（峰值极差 + 0.55），只在云量完整度 ≥50% 的模型之间比较。它与「数据完整度」是两个独立因子，合成后得到综合不确定性。" />}
+      subtitle={hasCrossValidation ? `${agreeLabel} · 分歧 ${(d * 100).toFixed(0)}%` : agreeLabel}
+      right={<InfoTip text="分歧度 = 峰值极差 /（峰值极差 + 0.55），只在事件窗云量完整度 ≥50% 的模型之间比较。置信度还显式包含主源完整度和交叉验证覆盖率；单源不获得一致性奖励。" />}
       bodyClass="!pt-0"
     >
       {/* 一致性条 */}
@@ -138,11 +140,15 @@ export function MultiModelCard({
         </span>
       </div>
       <p className="mt-1 text-[11px] leading-snug text-slate-500 break-anywhere">
-        {d < 0.18
-          ? '三源高度收敛，可放心出发。'
-          : d < 0.42
-            ? '主流一致，仍建议提前 10 分钟到场观察实况。'
-            : '模型分歧明显：优先参考本地临近云图与实况，备好多机位与多焦段。'}
+        {!hasCrossValidation
+          ? '只有一个可比主源，一致性未知；请结合临近云图与实况判断。'
+          : !fullCrossValidation
+            ? '部分模型缺测，当前一致性只覆盖可比模型，结论仍有额外不确定性。'
+            : d < 0.18
+              ? '当前模型峰值相近；这只说明输入收敛，不构成实拍效果保证。'
+              : d < 0.42
+                ? '模型大方向相近，仍建议提前 10 分钟到场观察实况。'
+                : '模型分歧明显：优先参考本地临近云图与实况，备好多机位与多焦段。'}
       </p>
       <div className="mt-1.5 flex flex-wrap gap-1">
         {models.map((m) => (

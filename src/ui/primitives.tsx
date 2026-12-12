@@ -27,7 +27,7 @@ export function Panel({
         <header className="flex items-start justify-between gap-3 px-4 pt-3.5 pb-2 sm:px-5 sm:pt-4">
           <div className="min-w-0">
             {title && <h2 className="bento-title">{title}</h2>}
-            {subtitle && <p className="mt-1 text-[11px] leading-snug text-slate-400/80 break-anywhere">{subtitle}</p>}
+            {subtitle && <p className="mt-1 text-[12px] leading-snug text-slate-400/80 break-anywhere">{subtitle}</p>}
           </div>
           {right && <div className="shrink-0">{right}</div>}
         </header>
@@ -215,7 +215,7 @@ export function Segmented<T extends string>({
     <div
       role="group"
       aria-label={ariaLabel}
-      className="inline-flex rounded-xl border border-white/10 bg-white/[0.035] p-0.5"
+      className="observatory-segmented inline-flex rounded-xl border border-white/10 bg-white/[0.035] p-0.5"
     >
       {options.map((o) => {
         const active = o.value === value;
