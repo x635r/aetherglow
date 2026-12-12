@@ -2,21 +2,9 @@ import { VIVIDNESS_CEILING } from '../../engine/constants';
 import type { SunsetPredictionOutput } from '../../engine/types';
 import { localClock, compassName16 } from '../../engine/SunsetPhysicsEngine';
 import { AnimatedNumber, InfoTip } from '../primitives';
+import { selectTwilightPlate } from '../shared/twilightPlates';
 
 const GRADE_ORDER = ['none', 'faint', 'minor', 'moderate', 'moderatePlus', 'majorLow', 'major', 'extreme', 'premium', 'epic'] as const;
-
-const ARCHIVAL_WASH: Record<(typeof GRADE_ORDER)[number], string> = {
-  none: '#274472',
-  faint: '#274472',
-  minor: '#274472',
-  moderate: '#8B5613',
-  moderatePlus: '#8B5613',
-  majorLow: '#B23A1A',
-  major: '#B23A1A',
-  extreme: '#B23A1A',
-  premium: '#A92B3A',
-  epic: '#A92B3A',
-};
 
 const SERIF_FONT =
   'var(--font-serif, "Iowan Old Style", "Palatino Linotype", "Songti SC", "STSong", "Noto Serif CJK SC", Georgia, serif)';
@@ -50,7 +38,7 @@ export function HeroScore({ p }: { p: SunsetPredictionOutput }) {
 
   const isHighGrade = eventExists && gradeIndex >= 5;
   const vividnessColor = isHighGrade ? '#B23A1A' : '#1C1B19';
-  const washColor = ARCHIVAL_WASH[theme.key] ?? '#274472';
+  const plate = selectTwilightPlate(p);
 
   return (
     <section className="atlas-plate relative overflow-hidden rounded-[2px] border border-[#1C1B19]/25 bg-[#FAF7F1] text-[#1C1B19] shadow-[0_1px_2px_rgba(28,27,25,0.04)]">
@@ -130,30 +118,20 @@ export function HeroScore({ p }: { p: SunsetPredictionOutput }) {
                   ))}
                 </div>
 
-                {/* Plate artwork viewport (native 16:9 1440x810) */}
+                {/* Plate artwork viewport (native 16:9 960x540 dynamic meteorological lithograph) */}
                 <div className="relative flex-1 overflow-hidden border border-[#1C1B19]/25 bg-[#F6F2EA]">
                   <img
-                    src="/illustrations/hero-twilight-plate.webp"
-                    alt={`暮光地平线石版画 · ${p.locationLabel}`}
-                    width={1440}
-                    height={810}
-                    fetchPriority="high"
+                    src={plate.src}
+                    alt={`${plate.alt} · ${p.locationLabel}`}
+                    width={960}
+                    height={540}
+                    {...({ fetchpriority: 'high' } as Record<string, string>)}
                     decoding="async"
                     className="block aspect-[16/9] w-full object-cover"
                   />
-                  {/* Archival mineral spectral wash (suppressed during polar day/night) */}
-                  {eventExists && (
-                    <div
-                      className="pointer-events-none absolute inset-0 opacity-20 mix-blend-multiply"
-                      style={{
-                        background: `linear-gradient(180deg, transparent 22%, ${washColor} 100%)`,
-                      }}
-                      aria-hidden="true"
-                    />
-                  )}
                   {/* Live Sun Altitude archival plate badge */}
                   <div className="num pointer-events-none absolute right-2 top-2 border border-[#1C1B19]/35 bg-[#FAF7F1]/[0.92] px-2 py-0.5 font-mono text-[11px] font-semibold tracking-[0.06em] text-[#1C1B19] shadow-[0_1px_2px_rgba(28,27,25,0.08)]">
-                    SUN {altDisplay}°
+                    {eventExists ? `SUN ${altDisplay}°` : 'SUN —'}
                   </div>
                   {/* Subtle azimuth corner marker */}
                   <div className="num pointer-events-none absolute bottom-2 left-2 border border-[#1C1B19]/25 bg-[#FAF7F1]/[0.88] px-1.5 py-0.5 font-mono text-[11px] text-[#46433D]">
@@ -190,15 +168,21 @@ export function HeroScore({ p }: { p: SunsetPredictionOutput }) {
               </div>
             </div>
 
-            <figcaption className="mt-2.5 flex items-baseline justify-between gap-2 border-b border-[#1C1B19]/15 pb-1.5 text-[12px] text-[#46433D]">
-              <span className="truncate">
+            <figcaption className="mt-2.5 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 border-b border-[#1C1B19]/15 pb-1.5 text-[12px] text-[#46433D]">
+              <span className="shrink-0">
                 <span className="font-mono text-[11px] font-semibold tracking-[0.12em] text-[#1C1B19]">
-                  PLATE I
+                  {plate.catalogNo}
                 </span>
-                <span className="mx-1.5 text-[#1C1B19]/35">·</span>
+                <span className="mx-1.5 text-[#1C1B19]/35" aria-hidden="true">·</span>
                 <span style={{ fontFamily: SERIF_FONT }}>
-                  {p.locationLabel} — {eventExists ? theme.toneName : '极昼 / 极夜'}
+                  {plate.titleZh}
                 </span>
+              </span>
+              <span
+                className="hidden min-w-0 truncate font-mono text-[11px] italic text-[#69645B] sm:inline"
+                title={plate.subtitleEn}
+              >
+                {plate.subtitleEn}
               </span>
             </figcaption>
           </figure>

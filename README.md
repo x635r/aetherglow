@@ -164,7 +164,8 @@ Path 2 使用有实际贡献云块的代表高度与距离，并按可见面积�
 - **Canvas**：自研 2D 光路剖面渲染器（`src/render/sectionRenderer.ts`）
 - **状态**：Zustand
 - **数据**：Open-Meteo（ECMWF IFS / NOAA GFS / DWD ICON）+ CAMS 气溶胶 + Copernicus DEM
-- **测试**：Vitest，14 文件 / **371 个用例**（含缓存子集、事件窗缺测、代表云块、光谱同源、rolling-origin 回测、云相态方向、气柱连续性等生产契约回归）
+- **图版**：30 幅定制气象石版画（`public/illustrations/plates/`），按预测结果动态选图（`src/ui/shared/twilightPlates.ts`，30 个状态 id）
+- **测试**：Vitest，15 文件 / **376 个用例**（含缓存子集、事件窗缺测、代表云块、光谱同源、rolling-origin 回测、云相态方向、气柱连续性、状态图版选择等生产契约回归）
 
 ## 目录结构
 
@@ -238,7 +239,7 @@ aetherglow/
 npm install
 npm run dev        # http://127.0.0.1:5173
 npm run build      # 类型检查 + 生产构建
-npm test           # 371 个测试
+npm test           # 376 个测试
 npm run validate   # 用实测标签评估准确率（见下方「验证」）
 ```
 
