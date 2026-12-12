@@ -9,19 +9,19 @@
 
 | 项 | 值 |
 | --- | --- |
-| 代码状态 | 2026-12-13 审计后（起点 `5048ff1`） |
+| 代码状态 | 第十三轮复审计后（`main @ cf79310`） |
 | 类型 | 纯前端（无后端、无数据库、无 Key） |
-| 代码量 | `src/` 16,318 行（主引擎 3,779 行）；文件清单以 `git ls-files` 为准 |
-| 测试 | 17 文件 / **418 项**，全通过 |
-| 构建 | JS 528.66 kB（index 232.75 + vendor-react 142.90 + vendor-chart 153.01）/ gzip 178.03 kB；CSS 44.32 kB / gzip 9.70 kB |
+| 代码量 | `src/` 15,719 行（主引擎 3,850 行）；文件清单以 `git ls-files` 为准 |
+| 测试 | 18 文件 / **427 项**，全通过 |
+| 构建 | JS 528.96 kB（index 233.05 + vendor-react 142.90 + vendor-chart 153.01）/ gzip 178.14 kB；CSS 44.32 kB / gzip 9.70 kB |
 | 技术栈 | React 18 + TypeScript 5.6 + Vite 6 + Tailwind 3 + Zustand 5 + Chart.js 4 |
 | 部署 | Cloudflare Pages（`wrangler pages deploy dist`） |
 | 运行时依赖 | 4 个（chart.js / react / react-dom / zustand），**零私有包** |
 
 ### 最新的审计报告
 
-- [2026-12-13 数据、算法、前端与方法对照](docs/AUDIT-2026-12-13.md)
-
+- `docs/AUDIT-2026-12-13-round2.md` —— 第十三轮独立复审计（**当前有效**）
+- `docs/AUDIT-2026-12-13.md` —— 第三方审计（发现 12 条，本轮已复核）
 - `docs/AUDIT-2026-12-12-round2.md` —— 第十二轮独立复审计
 - `docs/AUDIT-2026-12-12.md` —— 第十轮复审计
 - `docs/AUDIT-2026-12-05.md` —— 第九轮，已过期
@@ -52,7 +52,7 @@ cd aetherglow
 
 # 1) 基本检查（不需要网络）
 npm run typecheck         # 预期：无输出，exit 0
-npm test                  # 预期：17 files / 418 passed
+npm test                  # 预期：18 files / 427 passed
 npm run audit:svg         # 预期：0 个低于 11px
 npm run build             # 预期：dist/ 生成
 
@@ -71,7 +71,7 @@ npm run validate -- labels.example.csv
 
 ### 数字对不上时的排查顺序
 
-1. `npm test` 是否 418 全绿？少一个文件说明 `vitest.config` 或文件没被识别。
+1. `npm test` 是否 427 全绿？少一个文件说明 `vitest.config` 或文件没被识别。
 2. 先读 `docs/AUDIT-2026-12-12-round2.md`（当前有效）与 `HANDOFF.md`。
    历史报告里的哈希描述的是当时的代码状态，不能用来描述当前实现。
 3. 跑 `scratch/anchor-baseline.ts`，10 个值必须与 `tests/golden.test.ts` 的
@@ -129,7 +129,7 @@ src/render/sectionRenderer.ts   815 行   Canvas 剖面图（纯绘制，无物�
 src/ui/                       4,931 行   11 个组件 + 9 张卡片
 src/state/store.ts              479 行   Zustand store（含请求竞态守卫）
 tools/validate.ts               873 行   联网重算与离线指标
-tests/                        5,823 行   418 项
+tests/                        6,068 行   427 项
 scratch/                        853 行   29 个一次性探针（非测试，可复现证据）
 ```
 
@@ -314,7 +314,7 @@ npx vitest run tests/golden.test.ts       # 10 项精确基线
 ```bash
 npm ci && npm run typecheck && npm test && npm run audit:svg && npm run build
 ```
-三者全过 + 418 项测试 = 包完整。
+三者全过 + 427 项测试 = 包完整。
 
 ---
 
