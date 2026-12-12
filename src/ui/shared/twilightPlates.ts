@@ -339,39 +339,61 @@ function withModeCopy(plate: TwilightPlateMeta, mode: SunsetPredictionOutput['mo
  * 7. 常规 强度 × 主导云属 × 朝霞/晚霞 矩阵
  */
 export function selectTwilightPlate(p: SunsetPredictionOutput): TwilightPlateMeta {
+  // ── 0. 硬崩防护 ──
+  //
+  // 这个函数在 `HeroScore` 的渲染路径里同步调用，一旦抛异常，
+  // 整个 App 会被 `AppErrorBoundary` 兜住变成白屏报错页 ——
+  // 只因为一张配图选不出来。而这些字段在以下场景里**确实可能缺失**：
+  //   · 旧版 localStorage 缓存反序列化出的 prediction（新版本新增了字段）
+  //   · store 里 `withEnsemble` 的浅展开遇到结构不完整的对象
+  //   · 测试/故事书里手工构造的最小对象
+  // 所以所有可选结构统一做存在性判断，缺什么就当"没有该信号"，而不是崩掉。
+  // （实测：缺 veto / tactical / rings 三者任一都会抛 TypeError。）
+  const layers = Array.isArray(p?.layers) ? p.layers : [];
+  const rings = Array.isArray(p?.rings) ? p.rings : [];
+  const vividness = Number.isFinite(p?.vividness) ? p.vividness : 0;
+  const gradeKey = p?.grade ?? 'none';
+  const spectral = p?.spectral ?? ({ available: false, tone: 'unknown' } as SunsetPredictionOutput['spectral']);
+  const veto = p?.veto ?? null;
+  const timeline = p?.timeline ?? ({ afterglowProbability: 0, afterglowPeakVividness: 0 } as SunsetPredictionOutput['timeline']);
+  const godRayProbability = p?.tactical?.godRayProbability ?? 0;
+  const groundElevationM = Number.isFinite(p?.groundElevationM) ? p.groundElevationM : 0;
+  const sunAltitudeDeg = Number.isFinite(p?.sunAltitudeDeg) ? p.sunAltitudeDeg : 0;
+  const mode = p?.mode ?? 'sunset';
+
   // 1. Polar day / night
-  if (!p.eventExists) {
-    return p.sunAltitudeDeg > 0 ? TWILIGHT_PLATES['polar-day'] : TWILIGHT_PLATES['polar-night'];
+  if (!p?.eventExists) {
+    return sunAltitudeDeg > 0 ? TWILIGHT_PLATES['polar-day'] : TWILIGHT_PLATES['polar-night'];
   }
 
-  const highCover = maxVisibleCoverOf(p.layers, ['high'], p.groundElevationM);
-  const goldenCover = maxVisibleCoverOf(p.layers, ['golden'], p.groundElevationM);
-  const midCover = maxVisibleCoverOf(p.layers, ['golden', 'mid'], p.groundElevationM);
-  const lowCover = maxVisibleCoverOf(p.layers, ['low'], p.groundElevationM);
+  const highCover = maxVisibleCoverOf(layers, ['high'], groundElevationM);
+  const goldenCover = maxVisibleCoverOf(layers, ['golden'], groundElevationM);
+  const midCover = maxVisibleCoverOf(layers, ['golden', 'mid'], groundElevationM);
+  const lowCover = maxVisibleCoverOf(layers, ['low'], groundElevationM);
   const maxCloud = Math.max(highCover, midCover, lowCover);
 
   // 2. Explicit engine veto states (1-to-1 physical match, guarded lookup)
-  if (p.veto.active && p.veto.kind !== 'none') {
-    const vetoPlate = Object.prototype.hasOwnProperty.call(TWILIGHT_PLATES, p.veto.kind)
-      ? TWILIGHT_PLATES[p.veto.kind as TwilightPlateId]
+  if (veto?.active && veto.kind !== 'none') {
+    const vetoPlate = Object.prototype.hasOwnProperty.call(TWILIGHT_PLATES, veto.kind)
+      ? TWILIGHT_PLATES[veto.kind as TwilightPlateId]
       : undefined;
     if (vetoPlate) return vetoPlate;
   }
 
   // 3. Cloud-sea reversal (observer above low cloud deck with active twilight)
-  if (p.cloudSeaReversal && p.vividness >= 0.25) {
+  if (p?.cloudSeaReversal && vividness >= 0.25) {
     return TWILIGHT_PLATES['cloud-sea-reversal'];
   }
 
   // 4. Very faint / no burn (aligned with engine constants: none < 0.03, faint < 0.10)
-  if (p.vividness < 0.1 || p.grade === 'none' || p.grade === 'faint') {
+  if (vividness < 0.1 || gradeKey === 'none' || gradeKey === 'faint') {
     if (lowCover >= 0.65) return TWILIGHT_PLATES['low-cloud-lock'];
     if (midCover >= 0.72 && highCover >= 0.6) return TWILIGHT_PLATES['thick-deck'];
     if (maxCloud >= 0.72) return TWILIGHT_PLATES['overcast'];
-    if (p.spectral.available && p.spectral.tone === 'dusty') return TWILIGHT_PLATES['dusty-amber'];
-    if (p.spectral.available && p.spectral.tone === 'hazy') return TWILIGHT_PLATES['hazy-copper'];
+    if (spectral.available && spectral.tone === 'dusty') return TWILIGHT_PLATES['dusty-amber'];
+    if (spectral.available && spectral.tone === 'hazy') return TWILIGHT_PLATES['hazy-copper'];
     if (maxCloud < 0.15) {
-      return p.mode === 'sunrise'
+      return mode === 'sunrise'
         ? TWILIGHT_PLATES['clear-sunrise-dawn']
         : TWILIGHT_PLATES['clear-sky-calm'];
     }
@@ -379,70 +401,96 @@ export function selectTwilightPlate(p: SunsetPredictionOutput): TwilightPlateMet
   }
 
   // 5. Epic / premium crystal-air fire sky
-  if (p.grade === 'epic' || p.grade === 'premium' || (p.vividness >= 1.05 && p.spectral.crystal)) {
+  if (gradeKey === 'epic' || gradeKey === 'premium' || (vividness >= 1.05 && spectral.crystal)) {
     return TWILIGHT_PLATES['epic-crystal-fire'];
   }
 
   // 6. Distinct physical / topographic / aerosol phenomena
   // 6a. Secondary afterglow / pre-dawn violet high cirrus
+  //
+  // 门槛取 **0.45**，与 UI 侧「二烧激活」的判据一致
+  // （`TimelineCard.tsx` / `HeroScore.tsx` 都用 `afterglowProbability > 0.45`）。
+  //
+  // 上一版这里写 0.58，实测**永不成立**：`afterglowProbability =
+  // clamp(afterglowVivid / 1.05, 0, 0.92)`，而 `afterglowVivid` 由
+  // `1.05 × highSum × 高斯包络 × 增益 × 守卫` 给出，`highSum` 又只有
+  // `ROLE_WEIGHT.high × highUnion + …`（high 权重 0.46）——
+  // 10752 组构型实测上限 **0.431**。于是 6a 是死分支，这个图版只能
+  // 靠第 7 步的兜底分支到达，而那里没有太阳高度守卫（见下）。
   if (
-    p.timeline.afterglowProbability >= 0.58 &&
+    timeline.afterglowProbability >= 0.45 &&
     highCover >= 0.25 &&
-    (p.sunAltitudeDeg <= -2.0 || p.timeline.afterglowPeakVividness >= p.vividness * 0.85)
+    (sunAltitudeDeg <= -2.0 || timeline.afterglowPeakVividness >= vividness * 0.85)
   ) {
-    return withModeCopy(TWILIGHT_PLATES['afterglow-violet-cirrus'], p.mode);
+    return withModeCopy(TWILIGHT_PLATES['afterglow-violet-cirrus'], mode);
   }
 
   // 6b. Post-rain clearing (retreating rain showers with sunlit break)
-  const hasNearRain = p.rings.some((r) => r.ringKm <= 120 && r.precipitation >= 0.3);
-  if (hasNearRain && p.vividness >= 0.28) {
+  const hasNearRain = rings.some((r) => r.ringKm <= 120 && r.precipitation >= 0.3);
+  if (hasNearRain && vividness >= 0.28) {
     return TWILIGHT_PLATES['rain-showers-clearing'];
   }
 
   // 6c. Heavy visible low ceiling overhead with glowing open horizon slit
-  if (lowCover >= 0.5 && p.vividness >= 0.24) {
+  if (lowCover >= 0.5 && vividness >= 0.24) {
     return TWILIGHT_PLATES['stratocumulus-horizon-gap'];
   }
 
   // 6d. Crepuscular god rays through broken clouds
-  if (p.tactical.godRayProbability >= 0.45 && p.vividness >= 0.28) {
+  if (godRayProbability >= 0.45 && vividness >= 0.28) {
     return TWILIGHT_PLATES['god-rays'];
   }
 
   // 6e. High-altitude plateau / alpine lenticular twilight
-  if (p.groundElevationM >= 1200 && p.vividness >= 0.28 && midCover >= 0.18) {
+  if (groundElevationM >= 1200 && vividness >= 0.28 && midCover >= 0.18) {
     return TWILIGHT_PLATES['high-altitude-lenticular'];
   }
 
   // 6f. Dusty or hazy aerosol twilight tones
-  if (p.spectral.available && p.spectral.tone === 'dusty') {
+  if (spectral.available && spectral.tone === 'dusty') {
     return TWILIGHT_PLATES['dusty-amber'];
   }
-  if (p.spectral.available && p.spectral.tone === 'hazy' && p.vividness < 0.65) {
+  if (spectral.available && spectral.tone === 'hazy' && vividness < 0.65) {
     return TWILIGHT_PLATES['hazy-copper'];
   }
 
   // 7. Core Intensity × Cloud-Strata × Sunrise/Sunset Matrix
   const isMajor =
-    p.vividness >= 0.65 ||
-    p.grade === 'majorLow' ||
-    p.grade === 'major' ||
-    p.grade === 'extreme';
+    vividness >= 0.65 ||
+    gradeKey === 'majorLow' ||
+    gradeKey === 'major' ||
+    gradeKey === 'extreme';
 
   if (isMajor) {
-    if (p.mode === 'sunrise') return TWILIGHT_PLATES['major-sunrise-vermilion'];
+    if (mode === 'sunrise') return TWILIGHT_PLATES['major-sunrise-vermilion'];
     if (highCover >= 0.25 && goldenCover >= 0.25) return TWILIGHT_PLATES['major-double-deck-blaze'];
     if (highCover > goldenCover + 0.15) {
-      return withModeCopy(TWILIGHT_PLATES['afterglow-violet-cirrus'], p.mode);
+      // **只有太阳确实在地平线以下**才配「二烧紫霞」（第十二轮修复）。
+      //
+      // 上一版这里无条件复用 `afterglow-violet-cirrus`。它的标题是
+      // 「二烧紫霞 · 卷云余晖」、alt 明写「太阳位于地平线下时」，
+      // 而本分支只要求"高云主导"，与太阳位置无关。
+      // 实测 `400/300/250/200 = 0.5/0.5/0.45/0.35` 时 vividness=0.89、
+      // 太阳高度 −1.84°（一烧窗口内），却配上了"二烧紫霞"。
+      //
+      // 判据就按 alt 的字面意思：太阳在地平线以下。不用 −4° 那种更严的值
+      // —— 实测主评分峰值帧的太阳高度最低只到 **−2.25°**（再低 stage 权重
+      // 已经把 vividness 压到 0.1 以下，进不到 isMajor 分支），
+      // 拿 −4° 当门槛会让这个图版彻底不可达。
+      if (sunAltitudeDeg < 0) {
+        return withModeCopy(TWILIGHT_PLATES['afterglow-violet-cirrus'], mode);
+      }
+      // 太阳仍在地平线之上：高云主导的一烧，走双层共燃（卷云+高积云语汇）
+      return TWILIGHT_PLATES['major-double-deck-blaze'];
     }
     return TWILIGHT_PLATES['major-altocumulus-crimson'];
   }
 
   const isModerate =
-    (p.vividness >= 0.35 || p.grade === 'moderatePlus') && p.dual.advisory !== 'none';
+    (vividness >= 0.35 || gradeKey === 'moderatePlus') && p?.dual?.advisory !== 'none';
 
   if (isModerate) {
-    if (p.mode === 'sunrise') return TWILIGHT_PLATES['moderate-sunrise-gold'];
+    if (mode === 'sunrise') return TWILIGHT_PLATES['moderate-sunrise-gold'];
     if (highCover > midCover + 0.12) return TWILIGHT_PLATES['moderate-cirrus-rose'];
     return TWILIGHT_PLATES['moderate-altocumulus-gold'];
   }

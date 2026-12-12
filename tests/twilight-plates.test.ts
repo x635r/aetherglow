@@ -327,7 +327,13 @@ describe('twilightPlates 30-plate physical selector & asset integrity', () => {
     expect(epic.id).toBe('epic-crystal-fire');
     seen.add(epic.id);
 
-    // 6. Special physical phenomena
+    // 6a. 二烧紫霞 —— 门槛必须落在**物理可达区间**内。
+    //
+    // 这里用 0.38 而不是上一版的 0.72：`afterglowProbability` 的上限由
+    // `clamp(afterglowVivid / 1.05, 0, 0.92)` 决定，而 `afterglowVivid`
+    // 含 `ROLE_WEIGHT.high = 0.46` 的权重，10752 组构型实测上限是 **0.433**。
+    // 拿 0.72 当测试输入，等于用引擎永远产生不了的值去证明"这条分支能用"，
+    // 于是 0.58 的死门槛长期没被发现（第十二轮修复）。
     const afterglow = selectTwilightPlate(
       makeBasePrediction({
         vividness: 0.78,
@@ -336,7 +342,7 @@ describe('twilightPlates 30-plate physical selector & asset integrity', () => {
         layers: [makeLayer('250', 'high', 0.55), makeLayer('500', 'golden', 0.15), makeLayer('850', 'low', 0)],
         timeline: {
           ...makeBasePrediction().timeline,
-          afterglowProbability: 0.72,
+          afterglowProbability: 0.38,
           afterglowPeakVividness: 0.72,
         },
       }),
@@ -484,5 +490,156 @@ describe('twilightPlates 30-plate physical selector & asset integrity', () => {
     seen.add(majSunrise.id);
 
     expect(seen.size).toBe(30);
+  });
+});
+
+/**
+ * 第十二轮（2026-12-12）复审计：图版选择的三个缺陷。
+ *
+ * 这三个都不可能靠"跑一遍 golden"发现 —— 它们要嘛在退化输入下才触发，
+ * 要嘛门槛落在引擎物理不可达区间（于是永远走不到、也永远不报错）。
+ */
+describe('图版选择：退化输入不得抛异常', () => {
+  /**
+   * `selectTwilightPlate` 在 `HeroScore` 的渲染路径里同步调用。
+   * 一旦抛异常，React 会整棵树卸载、由 AppErrorBoundary 兜成白屏 ——
+   * 只因为一张配图选不出来。
+   *
+   * 这些字段在真实场景里**确实会缺**：旧版 localStorage 缓存反序列化、
+   * `withEnsemble` 的浅展开遇到结构不完整的对象、测试里手工构造的最小对象。
+   * 实测修复前缺 veto / tactical / rings 三者任一都抛 TypeError。
+   */
+  const minimal = {
+    eventExists: true,
+    sunAltitudeDeg: -2,
+    layers: [],
+    vividness: 0.5,
+    grade: 'majorLow',
+    spectral: { available: true, tone: 'normal', crystal: false },
+    rings: [],
+    timeline: { afterglowProbability: 0, afterglowPeakVividness: 0 },
+    tactical: { godRayProbability: 0 },
+    groundElevationM: 0,
+    mode: 'sunset',
+    cloudSeaReversal: false,
+    veto: { active: false, kind: 'none' },
+  } as unknown as SunsetPredictionOutput;
+
+  const degraded: Array<[string, Partial<Record<keyof SunsetPredictionOutput, unknown>>]> = [
+    ['缺 veto', { veto: undefined }],
+    ['缺 tactical', { tactical: undefined }],
+    ['缺 rings', { rings: undefined }],
+    ['缺 timeline', { timeline: undefined }],
+    ['缺 spectral', { spectral: undefined }],
+    ['缺 groundElevationM', { groundElevationM: undefined }],
+    ['缺 mode', { mode: undefined }],
+    ['缺 layers', { layers: undefined }],
+  ];
+
+  for (const [label, patch] of degraded) {
+    it(`${label} 时仍返回一个合法图版`, () => {
+      const broken = { ...minimal, ...patch } as unknown as SunsetPredictionOutput;
+      expect(() => selectTwilightPlate(broken)).not.toThrow();
+      const plate = selectTwilightPlate(broken);
+      expect(TWILIGHT_PLATES[plate.id]).toBeDefined();
+    });
+  }
+
+  it('veto.kind 是未来新增的越界值时安全降级', () => {
+    const future = {
+      ...minimal,
+      veto: { active: true, kind: 'future-kind' },
+    } as unknown as SunsetPredictionOutput;
+    expect(() => selectTwilightPlate(future)).not.toThrow();
+  });
+
+  it('vividness 为 NaN 时不产生 NaN 传播', () => {
+    const nan = { ...minimal, vividness: Number.NaN } as unknown as SunsetPredictionOutput;
+    const plate = selectTwilightPlate(nan);
+    expect(TWILIGHT_PLATES[plate.id]).toBeDefined();
+  });
+});
+
+describe('图版选择：二烧紫霞的太阳高度语义', () => {
+  /**
+   * `afterglow-violet-cirrus` 的标题是「二烧紫霞 · 卷云余晖」，
+   * alt 明写「太阳位于地平线下时」。
+   *
+   * 修复前第 7 步的 `highCover > goldenCover + 0.15` 分支**无条件**复用它，
+   * 于是「太阳仍在地平线上、高云主导的大烧」也被配成"二烧"。
+   */
+  const highDominant = (sunAlt: number) =>
+    makeBasePrediction({
+      vividness: 0.85,
+      grade: 'major',
+      sunAltitudeDeg: sunAlt,
+      layers: [makeLayer('250', 'high', 0.6), makeLayer('500', 'golden', 0.1), makeLayer('850', 'low', 0)],
+      timeline: {
+        ...makeBasePrediction().timeline,
+        afterglowProbability: 0.1,
+        afterglowPeakVividness: 0.1,
+      },
+    });
+
+  it('太阳在地平线上时不得配「二烧紫霞」', () => {
+    const plate = selectTwilightPlate(highDominant(1.5));
+    expect(plate.id).not.toBe('afterglow-violet-cirrus');
+  });
+
+  it('太阳在地平线下时仍可配「二烧紫霞」（分支没有被我关死）', () => {
+    const plate = selectTwilightPlate(highDominant(-1.5));
+    expect(plate.id).toBe('afterglow-violet-cirrus');
+  });
+});
+
+describe('图版选择：6a 门槛必须落在物理可达区间', () => {
+  /**
+   * `afterglowProbability >= 0.58` 曾让 6a 成为死分支。
+   *
+   * `afterglowProbability = clamp(afterglowVivid / 1.05, 0, 0.92)`，
+   * 而 `afterglowVivid` 含 `ROLE_WEIGHT.high = 0.46` 的权重，
+   * 10752 组构型实测上限 **0.433**。0.58 永不成立 → 图版只能靠第 7 步
+   * 的兜底到达，而那里当时没有太阳高度守卫。
+   *
+   * 现在门槛是 0.45（与 UI 侧「二烧激活」判据一致）。
+   * 本用例用 0.46（略高于 UI 阈值、且低于物理上限）验证分支确实能进。
+   */
+  it('afterglowProbability 略高于 UI 阈值时即可命中该图版', () => {
+    const plate = selectTwilightPlate(
+      makeBasePrediction({
+        vividness: 0.7,
+        grade: 'majorLow',
+        sunAltitudeDeg: -2.5,
+        layers: [makeLayer('250', 'high', 0.5), makeLayer('500', 'golden', 0.1), makeLayer('850', 'low', 0)],
+        timeline: {
+          ...makeBasePrediction().timeline,
+          afterglowProbability: 0.46,
+          afterglowPeakVividness: 0.65,
+        },
+      }),
+    );
+    expect(plate.id).toBe('afterglow-violet-cirrus');
+  });
+
+  it('图版门槛与 UI 的二烧激活阈值一致（0.45），不得再写成 0.58', () => {
+    // 若将来有人把门槛调回不可达区间，这条会失败。
+    //
+    // 构型刻意让 `highCover` 与 `goldenCover` 都 >= 0.25，
+    // 从而避开第 7 步的「高云主导」分支（那里太阳在地平线下时
+    // 也会正当地返回同一个图版），这样这条用例只测 6a 门槛本身。
+    const below = selectTwilightPlate(
+      makeBasePrediction({
+        vividness: 0.7,
+        grade: 'majorLow',
+        sunAltitudeDeg: -2.5,
+        layers: [makeLayer('250', 'high', 0.5), makeLayer('500', 'golden', 0.4), makeLayer('850', 'low', 0)],
+        timeline: {
+          ...makeBasePrediction().timeline,
+          afterglowProbability: 0.3,
+          afterglowPeakVividness: 0.6,
+        },
+      }),
+    );
+    expect(below.id).toBe('major-double-deck-blaze');
   });
 });

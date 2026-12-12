@@ -2600,25 +2600,92 @@ function vividnessOf(
   return compressVividness(Math.max(v, 0));
 }
 
+/**
+ * 加权**圆弧**均值色相（度）。
+ *
+ * 修两个独立缺陷（2026-12-12 第十一轮复审计）：
+ *
+ * ① **不可测帧不得以 hue=0 计入**。`colorChroma` 在三通道全部 underflow
+ *    （`max <= 1e-9`）时返回 `hue: 0`，那是"没有信息"，不是"纯红"。
+ *    旧实现直接把它按 vividness 加权平均 —— 实测这些帧吞掉 **16.9%–53.6%**
+ *    的权重（「全天无云」高达 53.6%），把均值系统性拉向红色：
+ *
+ *     场景                 旧 meanHue   仅有效帧
+ *     全天无云                13.50       29.09
+ *     卷云+高积云 · 大烧      23.77       30.05
+ *     水晶天                  26.36       32.00
+ *     黄金层+满铺卷云         20.73       26.04
+ *
+ *    配合 `>32 → 紫粉烈焰` 的阈值，等于"暗到算不出颜色"被算成更红，
+ *    而真正明亮的帧被算成"紫粉"—— 两个错误互相抵消，所以长期没暴露。
+ *
+ * ② **色相是圆弧量，不能算术平均**。35° 与 5° 的算术均值是 20°（偏黄），
+ *    而它们在色环上其实很接近，正确结果应接近 20° 附近的短弧中点之外——
+ *    真正的问题是跨 0° 时（例如 350° 与 10°）算术均值给 180°（青），
+ *    差了一个色环。这里用向量平均：Σw·(cos h, sin h) 的幅角。
+ *
+ * 同时还按**饱和度**加权：接近消色的帧（max≈min）色相数值上是噪声，
+ * 不应与高饱和的烈焰帧同权。
+ *
+ * @returns 0–360 度；若无任何可测且有色彩帧，回退到有效帧的算术均值，
+ *          再无则返回 0（此时 `skyTheme` 的档位判定不会用到它）。
+ */
+export function weightedCircularHue(
+  snapshots: Array<{ hue: number; chroma: number; beamMeasurable: boolean }>,
+  series: Array<{ vividness: number }>,
+): number {
+  let x = 0;
+  let y = 0;
+  let wsum = 0;
+  let arithmeticNum = 0;
+  let arithmeticDen = 0;
+  for (let i = 0; i < snapshots.length; i++) {
+    const s = snapshots[i];
+    const v = Number.isFinite(series[i]?.vividness) ? Math.max(series[i].vividness, 0) : 0;
+    if (v <= 0) continue;
+    arithmeticNum += s.hue * v;
+    arithmeticDen += v;
+    // `beamMeasurable` 是"三通道总量足以测比值"的判据；`chroma` 是饱和度。
+    // 两者任一为假都说明这一帧的 hue 不可信。
+    if (!s.beamMeasurable) continue;
+    const sat = Number.isFinite(s.chroma) ? s.chroma : 0;
+    if (sat <= 1e-6) continue;
+    const w = v * sat;
+    if (!(w > 0)) continue;
+    const rad = (s.hue * Math.PI) / 180;
+    x += Math.cos(rad) * w;
+    y += Math.sin(rad) * w;
+    wsum += w;
+  }
+  if (wsum > 0 && (x !== 0 || y !== 0)) {
+    const deg = (Math.atan2(y, x) * 180) / Math.PI;
+    return ((deg % 360) + 360) % 360;
+  }
+  if (arithmeticDen > 0) return arithmeticNum / arithmeticDen;
+  return 0;
+}
+
 function skyTheme(spectral: SpectralReport, grade: GradeKey, meanHue: number): SkyColorTheme {
   const base = GRADE_THEME[grade];
   let toneName = '金橙';
   if (spectral.tone === 'hazy') toneName = '浑浊灰橙';
   else if (spectral.tone === 'dusty') toneName = '沙尘铜黄';
   else if (grade === 'none') toneName = '阴天灰';
-  // **hue 判定必须对所有「会烧」的档生效**（第七轮 P1-01）。
+  // **色相分档必须按 HSV 语义命名**（2026-12-12 第十一轮复审计）。
   //
-  // 上一版只给 `epic` / `extreme` 用 meanHue 区分绯红与紫粉，
-  // 而本引擎实测 V 上限只有 **1.2088**，extreme 要求 V > 1.5 ——
-  // 该分支**永不进入**。于是 Path 2 的色相、臭氧 Chappuis 的色相、
-  // `toneName` 的绯红/紫粉判定全都是死路径：
-  // 用户看到的「紫霞二烧」实际来自 afterglowProbability 这个独立标量，
-  // 与「不是特判，是几何必然」的叙事有落差。
+  // 上一版写的是 `meanHue < 22 ? 绯红 : < 32 ? 金橙 : 紫粉烈焰`。
+  // 「>32 → 紫粉」名不符实：HSV 里 32–60° 是黄橙到琥珀，60–150° 是黄绿；
+  // 真正的紫（270–330°）需要 **b > g 且 r > g**，即绿通道被单独吸收。
   //
-  // 改为按 hue 三档（<22° 绯红 / 22–32° 金橙 / >32° 紫粉），
-  // 从 `moderatePlus` 起生效（此时光谱才有足够的信噪比）：
-  //   · hue 由 `beam.rgb` 的色相角导出，直接反映 Path 1 的红移程度
-  //   · 紫粉档来自臭氧 Chappuis 吃掉红光后的相对蓝紫抬升
+  // 实测 85781 组（太阳高度 −10…+5° × AOD 0–2 × 臭氧 150–700DU ×
+  // 云高 2–11.8km × Ångström 0.6–1.8 × RH 20–99%）网格：
+  // 复合色 hue 最高只到 **211°**，那是臭氧 Chappuis 吃掉 575–620nm 之后的
+  // **蓝调端**，240° 以上一次都没出现。物理上也可解释：550nm 夹在 610 与
+  // 465 之间，任何单调的消光谱都让 g 不可能同时低于 r 和 b；能造出紫的
+  // 只有"绿通道被单独吸收"的吸收体，而 Chappuis 吸收峰在 575/603nm（红侧）。
+  //
+  // 所以按实际可达区间重命名，并把蓝端单列 —— 宁可说"蓝调"，
+  // 也不要把蓝调时刻标成"紫粉烈焰"。
   else if (
     grade === 'moderatePlus' ||
     grade === 'majorLow' ||
@@ -2627,7 +2694,7 @@ function skyTheme(spectral: SpectralReport, grade: GradeKey, meanHue: number): S
     grade === 'extreme' ||
     grade === 'epic'
   ) {
-    toneName = meanHue < 22 ? '绯红烈焰' : meanHue < 32 ? '金橙' : '紫粉烈焰';
+    toneName = hueToneName(meanHue);
   } else if (grade === 'faint' || grade === 'minor') {
     toneName = '淡玫瑰金';
   }
@@ -2640,6 +2707,35 @@ function skyTheme(spectral: SpectralReport, grade: GradeKey, meanHue: number): S
     text: base.text,
     toneName,
   };
+}
+
+/**
+ * 色相角 → 中文色调名，**按实际可达区间**分档。
+ *
+ * 实测边界（85781 组几何 × 气溶胶 × 臭氧网格，
+ * 见 `skyTheme` 里的注释与 `tests/audit-2026-12-12-hue.test.ts`）：
+ *   · 0–12°   朱砂 / 深绯 —— 太阳贴地平线以下、气柱最长的窗口
+ *   · 12–24°  绯红 —— 一烧的典型色
+ *   · 24–38°  金橙 —— 黄金时刻的高积云
+ *   · 38–60°  琥珀 —— 云幕薄、太阳还偏高
+ *   · 60–150° 大黄绿 —— 只在太阳仍在地平线上（stage 很低）时出现，几乎不算霞
+ *   · 150–240° 群青 / 蓝调 —— 臭氧 Chappuis 吃掉 575–620nm 后蓝端抬升
+ *   · >240°   未观测到（需要绿通道被单独吸收，本光谱模型不含这种吸收体）
+ *
+ * 不再使用「紫粉烈焰」标注：实测紫（270–330°）在 85781 组中**从未出现**，
+ * 而旧实现的 `>32 → 紫粉` 实际落在琥珀区。若将来引入真正吸收绿光的
+ * 气溶胶（如特定矿物尘）或改用三刺激值以外的色彩空间，需要重新标定本表。
+ */
+function hueToneName(hue: number): string {
+  if (!Number.isFinite(hue)) return '金橙';
+  const h = ((hue % 360) + 360) % 360;
+  if (h < 12) return '朱砂深绯';
+  if (h < 24) return '绯红烈焰';
+  if (h < 38) return '金橙';
+  if (h < 60) return '琥珀';
+  if (h < 150) return '黄绿淡霞';
+  if (h < 240) return '群青蓝调';
+  return '紫罗兰';
 }
 
 /**
@@ -3478,8 +3574,7 @@ export function predictSunset(input: EngineInput): SunsetPredictionOutput {
   const gradeIfBurn = clamp(timeline.peakVividness, 0, 1.6);
   const advisory: 'none' | 'watch' | 'go' =
     burnProbability >= 0.6 ? 'go' : burnProbability >= 0.3 ? 'watch' : 'none';
-  const meanHue = snapshots.reduce((a, s, i) => a + s.hue * series[i].vividness, 0) /
-    Math.max(snapshots.reduce((a, _s, i) => a + series[i].vividness, 0), 1e-6);
+  const meanHue = weightedCircularHue(snapshots, series);
 
   // `noBurnAtAll` 是"没有任何云幕被点亮"，不等于"天空无云"。
   // 上一版把它当作 `clearSky` 传给 buildTactical，于是整层阴天（V≈0）
